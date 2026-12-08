@@ -1,0 +1,51 @@
+import { createRouter, createWebHistory } from 'vue-router'
+
+const routes = [
+  {
+    path: '/',
+    component: () => import('../layouts/MemberLayout.vue'),
+    children: [
+      { path: '', redirect: '/table' },
+      { path: 'results', name: 'member_results', component: () => import('../views/member/MemberResults.vue') },
+      { path: 'table', name: 'member_table', component: () => import('../views/member/MemberAbyssTable.vue') },
+      { path: 'personal', name: 'member_personal', component: () => import('../views/member/Personal.vue') },
+    ],
+  },
+  {
+    path: '/admin',
+    component: () => import('../layouts/AdminLayout.vue'),
+    children: [
+      { path: '', redirect: '/admin/select' },
+      { path: 'select', name: 'admin_select', component: () => import('../views/admin/IdentitySelect.vue') },
+      { path: 'roster', name: 'admin_roster', component: () => import('../views/admin/RosterManage.vue') },
+      { path: 'squads', name: 'admin_squads', component: () => import('../views/admin/SquadManage.vue') },
+      { path: 'upload', name: 'admin_upload', component: () => import('../views/admin/BattleUpload.vue') },
+      { path: 'loss', name: 'admin_loss', component: () => import('../views/admin/TalismanLoss.vue') },
+      { path: 'loss-stats', name: 'admin_loss_stats', component: () => import('../views/admin/LossStats.vue') },
+      { path: 'full', name: 'admin_full', component: () => import('../views/admin/FullResults.vue') },
+      { path: 'table', name: 'admin_table', component: () => import('../views/admin/AbyssTable.vue') },
+      { path: 'bottom15', name: 'admin_bottom15', component: () => import('../views/admin/Bottom15.vue') },
+    ],
+  },
+]
+
+const router = createRouter({
+  history: createWebHistory(),
+  routes,
+})
+
+// 管理端路由守卫：未选身份时重定向到身份选择页；丢符统计仅管理员可访问
+router.beforeEach((to) => {
+  if (to.path.startsWith('/admin') && to.path !== '/admin/select') {
+    const role = localStorage.getItem('abyss_role')
+    if (!role) {
+      return { path: '/admin/select' }
+    }
+    if (to.path === '/admin/loss-stats' && role !== 'admin') {
+      return { path: '/admin/loss' }
+    }
+  }
+  return true
+})
+
+export default router

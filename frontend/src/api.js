@@ -1,0 +1,91 @@
+import axios from 'axios'
+
+const http = axios.create({
+  baseURL: '/api',
+  timeout: 60000,
+})
+
+http.interceptors.response.use(
+  (r) => r.data,
+  (err) => {
+    const msg = err.response?.data?.detail || err.message
+    return Promise.reject(new Error(typeof msg === 'string' ? msg : JSON.stringify(msg)))
+  }
+)
+
+// common
+export const apiSeasons = () => http.get('/common/seasons')
+export const apiActiveSeason = () => http.get('/common/seasons/active')
+export const apiRounds = (seasonId) => http.get('/common/rounds', { params: { season_id: seasonId } })
+
+// admin
+export const apiIdentityInfo = () => http.get('/admin/identity/info')
+export const apiVerifyPassword = (password) => http.post('/admin/verify-password', { password })
+export const apiCreateSeason = (payload) => http.post('/admin/seasons', payload)
+export const apiUpdateSeason = (id, payload) => http.put(`/admin/seasons/${id}`, payload)
+export const apiListSquads = () => http.get('/admin/squads')
+export const apiUpsertSquad = (squadNo, payload) => http.put(`/admin/squads/${squadNo}`, payload)
+export const apiListMembers = (squadNo) => http.get('/admin/members', { params: { squad_no: squadNo } })
+export const apiCreateMember = (payload) => http.post('/admin/members', payload)
+export const apiUpdateMember = (id, payload) => http.put(`/admin/members/${id}`, payload)
+export const apiDeleteMember = (id) => http.delete(`/admin/members/${id}`)
+export const apiRemoveFromSquad = (id) => http.put(`/admin/members/${id}/remove-from-squad`)
+export const apiSetCaptain = (id) => http.put(`/admin/members/${id}/set-captain`)
+export const apiUnsetCaptain = (id) => http.put(`/admin/members/${id}/unset-captain`)
+export const apiAssignSquad = (id, squadNo) => http.put(`/admin/members/${id}/assign-squad/${squadNo}`)
+export const apiConfirmNickname = (id, nickname) => http.put(`/admin/members/${id}/confirm-nickname`, { current_nickname: nickname })
+export const apiImportMembers = (payload) => http.post('/admin/members/import', payload)
+export const apiSyncRoster = (file) => {
+  const fd = new FormData()
+  fd.append('file', file)
+  return http.post('/admin/roster/sync-upload', fd, { headers: { 'Content-Type': 'multipart/form-data' } })
+}
+export const apiUploadReport = (file, { seasonId, weekKey } = {}) => {
+  const fd = new FormData()
+  fd.append('file', file)
+  const params = {}
+  if (seasonId != null) params.season_id = seasonId
+  if (weekKey) params.week_key = weekKey
+  return http.post('/admin/battle-reports/upload', fd, { params, headers: { 'Content-Type': 'multipart/form-data' } })
+}
+export const apiGetBattleReports = (roundId) => http.get('/admin/battle-reports', { params: { round_id: roundId } })
+export const apiSubmitLoss = (payload) => http.post('/admin/talisman-loss', payload)
+export const apiGetLoss = (roundId, squadNo) => http.get('/admin/talisman-loss', { params: { round_id: roundId, squad_no: squadNo } })
+export const apiRoundRoster = (roundId, squadNo) => http.get('/admin/round-roster', { params: { round_id: roundId, squad_no: squadNo } })
+export const apiImportLossTable = (file, roundId) => {
+  const fd = new FormData()
+  fd.append('file', file)
+  return http.post('/admin/talisman-loss/import-upload', fd, { params: { round_id: roundId }, headers: { 'Content-Type': 'multipart/form-data' } })
+}
+export const apiFullResults = (roundId) => http.get('/admin/results/full', { params: { round_id: roundId } })
+export const apiAdminAbyssTable = (roundId) => http.get('/admin/results/abyss-table', { params: { round_id: roundId } })
+export const apiBottom15 = (seasonId, minCount = 1) => http.get('/admin/results/bottom15', { params: { season_id: seasonId, min_count: minCount } })
+export const apiRecompute = (roundId) => http.post('/admin/results/recompute', null, { params: { round_id: roundId } })
+export const apiExportAbyssTableUrl = (roundId) => `/api/admin/export/abyss-table?round_id=${roundId}`
+export const apiAdvanceRound = (seasonId, currentRoundId) => http.post('/admin/advance-round', { season_id: seasonId, current_round_id: currentRoundId })
+
+// 每周小队名单快照
+export const apiSaveSquadRoster = (roundId) => http.post('/admin/squad-roster/save', { round_id: roundId })
+export const apiSquadRosterStatus = (roundId) => http.get('/admin/squad-roster/status', { params: { round_id: roundId } })
+
+// 导出
+export const apiExportSquadsCsvUrl = () => `/api/admin/export/squads-csv`
+export const apiExportSquadImageUrl = (roundId) => `/api/admin/export/squad-table-image${roundId ? `?round_id=${roundId}` : ''}`
+export const apiExportTalismanLossCsvUrl = (roundId) => `/api/admin/export/talisman-loss-csv?round_id=${roundId}`
+export const apiExportLossStatsCsvUrl = (roundId) => `/api/admin/export/loss-stats-csv?round_id=${roundId}`
+export const apiExportLossStatsImageUrl = (roundId) => `/api/admin/export/loss-stats-image?round_id=${roundId}`
+
+// 丢符统计
+export const apiLossStatsMatrix = (roundId) => http.get('/admin/loss-stats/matrix', { params: { round_id: roundId } })
+export const apiLossStatsLayerInfo = (roundId) => http.get('/admin/loss-stats/layer-info', { params: { round_id: roundId } })
+export const apiSaveLossStatsRoundInfo = (payload) => http.put('/admin/loss-stats/round-info', payload)
+
+// 层配置（每层 Boss 血量 + 伤害比例，按轮次生效）
+export const apiLayerConfigs = (roundId) => http.get('/admin/layer-configs', { params: { round_id: roundId } })
+export const apiSaveLayerConfigs = (layers, roundIds) => http.put('/admin/layer-configs', { layers, round_ids: roundIds })
+export const apiRecomputeRound = (roundId) => http.post('/admin/results/recompute', null, { params: { round_id: roundId } })
+
+// member
+export const apiPublicResults = (roundId) => http.get('/member/results/public', { params: { round_id: roundId } })
+export const apiMemberAbyssTable = (roundId) => http.get('/member/abyss-table', { params: { round_id: roundId } })
+export const apiPersonal = (uid, seasonId) => http.get('/member/personal', { params: { uid, season_id: seasonId } })

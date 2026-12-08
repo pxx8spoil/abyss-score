@@ -1,0 +1,56 @@
+"""应用配置。
+
+安全策略：敏感项（数据库密码、管理端密码）一律从环境变量读取，禁止写入仓库。
+本地开发可复制 `.env.example` 为 `.env` 填写真实值（`.env` 已被 .gitignore 忽略）。
+"""
+import os
+from pathlib import Path
+
+
+def _load_dotenv(path: Path) -> None:
+    """极简 .env 读取：KEY=VALUE，不覆盖已存在的环境变量。"""
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+
+
+# backend/app/core/config.py -> 项目根目录
+_load_dotenv(Path(__file__).resolve().parents[3] / ".env")
+
+
+class Settings:
+    DB_HOST: str = os.getenv("ABYSS_DB_HOST", "127.0.0.1")
+    DB_PORT: int = int(os.getenv("ABYSS_DB_PORT", "3306"))
+    DB_USER: str = os.getenv("ABYSS_DB_USER", "abyss")
+    DB_PASSWORD: str = os.getenv("ABYSS_DB_PASSWORD", "")
+    DB_NAME: str = os.getenv("ABYSS_DB_NAME", "abyss_score")
+
+    # 决定每周后多少名标记为后15名（劝退预警用）
+    BOTTOM_N: int = int(os.getenv("ABYSS_BOTTOM_N", "15"))
+
+    # 深渊层数范围：0 表示未丢符，56..75 为深渊层（新增层时只改这里的上限）
+    ABYSS_LAYER_MIN: int = int(os.getenv("ABYSS_LAYER_MIN", "56"))
+    ABYSS_LAYER_MAX: int = int(os.getenv("ABYSS_LAYER_MAX", "75"))
+
+    @property
+    def database_url(self) -> str:
+        return (
+            f"mysql+pymysql://{self.DB_USER}:{self.DB_PASSWORD}"
+            f"@{self.DB_HOST}:{self.DB_PORT}/{self.DB_NAME}?charset=utf8mb4"
+        )
+
+    @property
+    def database_url_no_db(self) -> str:
+        """不带库名的连接，用于首次建库。"""
+        return (
+            f"mysql+pymysql://{self.DB_USER}:{self.DB_PASSWORD}"
+            f"@{self.DB_HOST}:{self.DB_PORT}/?charset=utf8mb4"
+        )
+
+
+settings = Settings()

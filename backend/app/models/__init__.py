@@ -1,0 +1,28 @@
+"""SQLAlchemy ORM 模型，共 9 张表（无 users 表，无登录）。"""
+from app.models.squad import Squad
+from app.models.member import Member
+from app.models.season import Season
+from app.models.abyss_round import AbyssRound
+from app.models.battle_report import BattleReport
+from app.models.talisman_loss import TalismanLoss
+from app.models.talisman_damage_chart import TalismanDamageChart
+from app.models.abyss_result import AbyssResult
+from app.models.member_nickname_log import MemberNicknameLog
+from app.models.round_layer_info import RoundLayerInfo
+from app.models.round_layer_config import RoundLayerConfig
+from app.models.squad_roster_snapshot import SquadRosterSnapshot
+
+__all__ = [
+    "Squad",
+    "Member",
+    "Season",
+    "AbyssRound",
+    "BattleReport",
+    "TalismanLoss",
+    "TalismanDamageChart",
+    "AbyssResult",
+    "MemberNicknameLog",
+    "RoundLayerInfo",
+    "RoundLayerConfig",
+    "SquadRosterSnapshot",
+]

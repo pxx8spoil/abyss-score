@@ -1,0 +1,366 @@
+<template>
+  <div>
+    <el-card>
+      <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:12px">
+        <h2 style="margin:0">丢符统计</h2>
+        <div style="display:flex; gap:8px; flex-wrap:wrap">
+          <el-select v-model="seasonId" @change="loadRounds" size="default" style="width:120px">
+            <el-option v-for="s in seasons" :key="s.id" :label="s.season_code" :value="s.id" />
+          </el-select>
+          <el-select v-model="roundId" @change="loadData" size="default" style="width:220px">
+            <el-option v-for="r in rounds" :key="r.id" :label="`${r.round_date} (${r.week_key})`" :value="r.id" />
+          </el-select>
+          <el-button @click="openLayerConfigDlg">层配置</el-button>
+          <el-button type="primary" :loading="saving" @click="saveRoundInfo" :disabled="!roundId">保存</el-button>
+          <el-button @click="exportCsv" :disabled="!roundId">导出CSV</el-button>
+          <el-button @click="exportImage" :disabled="!roundId">导出图片</el-button>
+        </div>
+      </div>
+
+      <!-- 表1：小队×层数丢符人数矩阵 -->
+      <h3 style="margin-top:20px">一、各小队丢符层数分布</h3>
+      <el-table
+        :data="squadRows"
+        border
+        size="small"
+        :header-cell-style="{ background: '#fff3cd' }"
+        :row-class-name="matrixRowClass"
+        :cell-class-name="matrixCellClass"
+      >
+        <el-table-column label="小队" prop="label" width="72" fixed align="center" />
+        <el-table-column v-for="l in layers" :key="l" :prop="String(l)" :label="String(l)" width="56" align="center">
+          <template #header>
+            <div>{{ bossName(l) }}</div>
+            <div style="font-weight:normal;color:#606266">{{ l }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="空" prop="zero" width="56" align="center" />
+      </el-table>
+
+      <!-- 表2：层数/血量/Boss/次数/丢符数 -->
+      <h3 style="margin-top:24px">二、深渊层信息</h3>
+      <div style="display:flex; align-items:center; gap:12px; margin-bottom:10px; flex-wrap:wrap">
+        <span>赛季：{{ currentSeasonCode }}</span>
+        <span>轮次：{{ currentRoundLabel }}</span>
+        <span style="display:inline-flex; align-items:center; gap:6px">
+          属性：<el-input v-model="element" placeholder="如 风系" style="width:140px" size="small" />
+        </span>
+      </div>
+      <el-table
+        :data="layerRows"
+        border
+        size="small"
+        :header-cell-style="{ background: '#fff3cd' }"
+        :row-class-name="layerRowClass"
+        :cell-class-name="layerCellClass"
+      >
+        <el-table-column label="层数" prop="layer" width="70" align="center" />
+        <el-table-column label="血量(万)" prop="hp" width="90" align="center" />
+        <el-table-column label="Boss" prop="boss_name" width="160">
+          <template #default="{ row }">
+            <el-input
+              v-if="!row.__isSummary"
+              :model-value="row.boss_name"
+              size="small"
+              placeholder="Boss名称"
+              @update:model-value="(v) => { row.boss_name = v; onBossInput(row) }"
+            />
+          </template>
+        </el-table-column>
+        <el-table-column label="次数" prop="times" width="110" align="center">
+          <template #default="{ row }">
+            <el-select
+              v-if="!row.__isSummary"
+              :model-value="row.times"
+              size="small"
+              style="width:80px"
+              @update:model-value="(v) => { row.times = v; recalcAvgHp(row) }"
+            >
+              <el-option :value="0" label="0" />
+              <el-option :value="1" label="1" />
+              <el-option :value="1.5" label="1.5" />
+              <el-option :value="2" label="2" />
+            </el-select>
+          </template>
+        </el-table-column>
+        <el-table-column label="丢符数" prop="lost_count" width="90" align="center" />
+        <el-table-column label="剩余血量(万)" prop="remaining_hp" width="120" align="center">
+          <template #default="{ row }">
+            <el-input-number
+              v-if="!row.__isSummary"
+              v-model="row.remaining_hp"
+              size="small"
+              :min="0"
+              :controls="false"
+              placeholder="0"
+              style="width: 100px"
+            />
+          </template>
+        </el-table-column>
+        <el-table-column label="人均血量" prop="avg_hp" width="100" align="center" />
+      </el-table>
+    </el-card>
+
+    <!-- 层配置弹窗：每层 Boss 血量 + 丢符伤害比例，按所选轮次生效 -->
+    <el-dialog v-model="cfgDlgVisible" title="层配置（Boss 血量 + 丢符伤害比例）" width="680px" append-to-body>
+      <div style="margin-bottom:10px">
+        <span style="color:#909399; font-size:13px; display:block; margin-bottom:8px">
+          配置按轮次保存：默认只作用于当前轮；未勾选的历史轮次成绩保持不变。后续轮次自动沿用最近一轮的比例。
+        </span>
+        <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px">
+          <span style="font-size:14px; color:#303133">生效轮次：</span>
+          <el-select
+            v-model="targetRoundIds"
+            multiple
+            collapse-tags
+            collapse-tags-tooltip
+            size="small"
+            placeholder="选择生效轮次（默认当前轮）"
+            style="flex:1; min-width:320px"
+          >
+            <el-option
+              v-for="r in rounds"
+              :key="r.id"
+              :label="`${r.round_date} (${r.week_key})`"
+              :value="r.id"
+            />
+          </el-select>
+        </div>
+        <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap">
+          <span style="font-size:14px">统一比例：</span>
+          <el-input-number
+            v-model="globalRatioPct"
+            :min="0" :max="100" :step="0.1"
+            :controls="false"
+            style="width:110px"
+          />
+          <span style="color:#909399; font-size:13px">%</span>
+          <el-button type="primary" size="small" @click="applyGlobalRatio">应用到所有层</el-button>
+        </div>
+      </div>
+      <el-table :data="cfgRows" border size="small" :header-cell-style="{ background: '#fff3cd' }">
+        <el-table-column label="层数" prop="layer" width="80" align="center" />
+        <el-table-column label="Boss血量(万)" width="160" align="center">
+          <template #default="{ row }">
+            <el-input-number v-model="row.boss_hp_wan" size="small" :min="0" :controls="false" style="width:130px" />
+          </template>
+        </el-table-column>
+        <el-table-column label="丢符伤害(自动)" width="180" align="center">
+          <template #default="{ row }">
+            <span>{{ computeRowDamage(row).toLocaleString() }}</span>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <el-button @click="cfgDlgVisible = false">取消</el-button>
+        <el-button :loading="cfgSaving" @click="saveLayerConfigs">保存</el-button>
+        <el-button :loading="cfgSaving" type="primary" @click="saveAndRecompute">保存并重算</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
+import {
+  apiSeasons, apiRounds,
+  apiLossStatsMatrix, apiLossStatsLayerInfo, apiSaveLossStatsRoundInfo,
+  apiExportLossStatsCsvUrl, apiExportLossStatsImageUrl,
+  apiLayerConfigs, apiSaveLayerConfigs, apiRecomputeRound,
+} from '../../api'
+
+const seasons = ref([])
+const seasonId = ref(null)
+const rounds = ref([])
+const roundId = ref(null)
+const layers = []
+for (let i = 56; i <= 75; i++) layers.push(i)
+
+// squadRows 末尾追加一行 __isSummary 合计行；layerRows 同理
+const squadRows = ref([])
+const layerRows = ref([])
+const element = ref('')
+const saving = ref(false)
+
+// 层配置弹窗
+const cfgDlgVisible = ref(false)
+const cfgSaving = ref(false)
+const cfgRows = ref([])  // [{layer, boss_hp_wan, damage_ratio}]
+const globalRatioPct = ref(1.4)  // 统一比例（%）
+const targetRoundIds = ref([])  // 本次配置生效的轮次，默认当前轮
+
+const currentSeasonCode = computed(() => {
+  const s = seasons.value.find(x => x.id === seasonId.value)
+  return s ? s.season_code : '-'
+})
+const currentRoundLabel = computed(() => {
+  const r = rounds.value.find(x => x.id === roundId.value)
+  return r ? `${r.round_date} (${r.week_key})` : '-'
+})
+
+function bossName(layer) {
+  const r = layerRows.value.find(x => x.layer === layer)
+  return r ? (r.boss_name || '') : ''
+}
+
+// ===== 表1行/单元格样式 =====
+function matrixRowClass({ row }) { return row.__isSummary ? 'sum-row' : '' }
+function matrixCellClass({ row, column, columnIndex }) {
+  if (columnIndex === 0) return row.__isSummary ? 'sum-label' : ''
+  const v = Number(row[column.property] || 0)
+  if (v <= 0) return row.__isSummary ? 'sum-cell' : ''
+  return row.__isSummary ? 'sum-cell-red' : 'cell-red'
+}
+
+// ===== 表2行/单元格样式 =====
+function layerRowClass({ row }) { return row.__isSummary ? 'sum-row' : '' }
+function layerCellClass({ row, column }) {
+  if (!row.__isSummary) {
+    return column.property === 'lost_count' && row.lost_count > 0 ? 'cell-red' : ''
+  }
+  return column.property === 'lost_count' ? 'sum-cell-red' : 'sum-cell'
+}
+
+async function loadSeasons() {
+  seasons.value = await apiSeasons()
+  if (seasons.value.length) { seasonId.value = seasons.value[0].id; loadRounds() }
+}
+async function loadRounds() {
+  if (!seasonId.value) return
+  rounds.value = await apiRounds(seasonId.value)
+  targetRoundIds.value = []
+  if (rounds.value.length) { roundId.value = rounds.value[0].id; loadData() }
+  else { roundId.value = null; layerRows.value = []; squadRows.value = [] }
+}
+async function loadData() {
+  if (!roundId.value) return
+  const [matrix, info] = await Promise.all([
+    apiLossStatsMatrix(roundId.value),
+    apiLossStatsLayerInfo(roundId.value),
+  ])
+  const dataRows = matrix.squads.map(sq => ({ label: `第${sq.squad_no}队`, ...sq.counts }))
+  squadRows.value = [...dataRows, { label: '合计', __isSummary: true, ...matrix.totals }]
+  const rows = info.rows
+  const total = rows.reduce((s, r) => s + (r.lost_count || 0), 0)
+  layerRows.value = [...rows, { layer: '合计', hp: '', boss_name: '', times: '', remaining_hp: '', avg_hp: '', lost_count: total, __isSummary: true }]
+  element.value = info.element || ''
+}
+
+function recalcAvgHp(row) {
+  const hp = Number(row.hp) || 0
+  const times = Number(row.times) || 0
+  row.avg_hp = times > 0 ? Math.round(hp / times * 10) / 10 : 0
+}
+function onBossInput(row) {
+  const hasBoss = !!(row.boss_name && row.boss_name.trim())
+  if (hasBoss) { if (!row.times) row.times = 1 } else { row.times = 0 }
+  recalcAvgHp(row)
+}
+
+async function saveRoundInfo() {
+  saving.value = true
+  try {
+    await apiSaveLossStatsRoundInfo({
+      round_id: roundId.value,
+      element: element.value,
+      layers: layerRows.value
+        .filter(r => !r.__isSummary)
+        .map(r => ({ layer: r.layer, boss_name: r.boss_name, times: r.times, remaining_hp: r.remaining_hp })),
+    })
+    ElMessage.success('已保存')
+  } catch (e) { ElMessage.error(e.message) }
+  finally { saving.value = false }
+}
+function exportCsv() { window.open(apiExportLossStatsCsvUrl(roundId.value), '_blank') }
+function exportImage() { window.open(apiExportLossStatsImageUrl(roundId.value), '_blank') }
+
+// ===== 按轮次层配置 =====
+function computeRowDamage(row) {
+  return Math.round((Number(row.boss_hp_wan) || 0) * 10000 * (Number(row.damage_ratio) || 0))
+}
+function applyGlobalRatio() {
+  const r = (Number(globalRatioPct.value) || 0) / 100
+  cfgRows.value.forEach(row => { row.damage_ratio = r })
+  ElMessage.success(`已将所有层比例统一为 ${globalRatioPct.value}%`)
+}
+async function openLayerConfigDlg() {
+  try {
+    const baseRoundId = roundId.value || rounds.value[0]?.id
+    const all = await apiLayerConfigs(baseRoundId)
+    const wanted = new Set([0, ...layers])
+    cfgRows.value = all
+      .filter(r => wanted.has(r.layer))
+      .sort((a, b) => a.layer - b.layer)
+      .map(r => ({
+        layer: r.layer,
+        boss_hp_wan: r.boss_hp_wan,
+        damage_ratio: r.damage_ratio,
+      }))
+    // 用 56 层的比例初始化统一比例（通常所有层一致）
+    const first = cfgRows.value.find(r => r.layer === 56) || cfgRows.value[0]
+    globalRatioPct.value = first ? Math.round(first.damage_ratio * 1000) / 10 : 1.4
+    // 默认只选中当前轮（列表已按日期倒序，第一项即最近的周五轮次）
+    targetRoundIds.value = baseRoundId ? [baseRoundId] : []
+    cfgDlgVisible.value = true
+  } catch (e) { ElMessage.error(e.message) }
+}
+
+function collectLayerPayload() {
+  return cfgRows.value.map(r => ({
+    layer: r.layer,
+    boss_hp_wan: Number(r.boss_hp_wan) || 0,
+    damage_ratio: Number(r.damage_ratio) || 0.014,
+  }))
+}
+
+async function persistLayerConfigs() {
+  if (!targetRoundIds.value.length) {
+    ElMessage.warning('请选择至少一个生效轮次')
+    return false
+  }
+  await apiSaveLayerConfigs(collectLayerPayload(), targetRoundIds.value)
+  ElMessage.success('层配置已保存到所选轮次')
+  cfgDlgVisible.value = false
+  await loadData()
+  return true
+}
+
+async function saveLayerConfigs() {
+  cfgSaving.value = true
+  try {
+    await persistLayerConfigs()
+  } catch (e) { ElMessage.error(e.message) }
+  finally { cfgSaving.value = false }
+}
+
+async function saveAndRecompute() {
+  cfgSaving.value = true
+  try {
+    const ok = await persistLayerConfigs()
+    if (!ok) return
+    // 只重算本次明确选中的轮次；未选中的历史成绩保持原样
+    let okCount = 0, skipCount = 0
+    for (const rid of targetRoundIds.value) {
+      try {
+        const res = await apiRecomputeRound(rid)
+        if (res && res.computed > 0) okCount++
+        else skipCount++
+      } catch {}
+    }
+    ElMessage.success(`重算完成：${okCount} 轮已重算，${skipCount} 轮无战报跳过`)
+    await loadData()
+  } catch (e) { ElMessage.error(e.message) }
+  finally { cfgSaving.value = false }
+}
+
+onMounted(loadSeasons)
+</script>
+
+<style scoped>
+:deep(td.cell-red .cell) { color: #e64343; font-weight: bold; }
+:deep(tr.sum-row td.el-table__cell) { background: #ffe0e0 !important; }
+:deep(td.sum-cell .cell), :deep(td.sum-label .cell) { font-weight: bold; color: #303133; }
+:deep(td.sum-cell-red .cell) { font-weight: bold; color: #e64343; }
+:deep(tr.sum-row:hover > td.el-table__cell) { background: #ffe0e0 !important; }
+</style>

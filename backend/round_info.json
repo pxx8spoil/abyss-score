@@ -1,0 +1,24 @@
+﻿{
+  "round_id": 2,
+  "element": "风系",
+  "layers": [
+    {"layer": 56, "boss_name": "前台", "times": 1},
+    {"layer": 57, "boss_name": "雪式神", "times": 1},
+    {"layer": 58, "boss_name": "沙克", "times": 1},
+    {"layer": 59, "boss_name": "雪影", "times": 1},
+    {"layer": 60, "boss_name": "沙克", "times": 1},
+    {"layer": 61, "boss_name": "大太郎", "times": 1},
+    {"layer": 62, "boss_name": "暗之身", "times": 1},
+    {"layer": 63, "boss_name": "雪式神", "times": 1},
+    {"layer": 64, "boss_name": "大太郎", "times": 1},
+    {"layer": 65, "boss_name": "董事长", "times": 2},
+    {"layer": 66, "boss_name": "阳剑", "times": 1},
+    {"layer": 67, "boss_name": "毒龙", "times": 2},
+    {"layer": 68, "boss_name": "阳剑", "times": 2},
+    {"layer": 69, "boss_name": "阳剑", "times": 1},
+    {"layer": 70, "boss_name": "", "times": 1},
+    {"layer": 71, "boss_name": "", "times": 1},
+    {"layer": 72, "boss_name": "", "times": 1},
+    {"layer": 73, "boss_name": "", "times": 1}
+  ]
+}

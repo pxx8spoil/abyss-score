@@ -1,0 +1,54 @@
+# ===== 环境变量与密钥（禁止提交）=====
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+.ssh/
+id_rsa*
+id_ed25519*
+
+# ===== 数据备份 / 导出 =====
+*.sql
+*.sql.gz
+*.dump
+backup/
+backups/
+*.db
+*.sqlite
+*.sqlite3
+
+# ===== 日志 =====
+logs/
+*.log
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+
+# ===== 前端 =====
+node_modules/
+dist/
+.vite/
+npm-debug.log*
+yarn-error.log*
+
+# ===== IDE / 系统 =====
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ===== 运行产物 =====
+.screenshots/
