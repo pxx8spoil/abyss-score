@@ -21,13 +21,36 @@
         title="属性解析顺序"
       >
         <div>先按后缀规则去掉「强化 / ·强化 / 强化版」等写法，再查别名得到规范属性；满足阈值的 top2 会折算为 top1。</div>
+        <div class="tip">规范名是参与匹配的标准写法，别名是历史数据里出现过的其它写法；任一别名命中即归到该规范名。</div>
       </el-alert>
 
       <h3>top1 属性</h3>
       <div class="tier-box">
+        <div class="attr-head">
+          <span class="name-col">规范名</span>
+          <span class="alias-col">别名</span>
+          <span class="op-col">操作</span>
+        </div>
         <div v-for="(item, idx) in form.top1" :key="`top1-${idx}`" class="attr-row">
-          <el-input v-model="item.name" placeholder="规范属性名" class="name-input" />
-          <el-input v-model="item.aliases" placeholder="别名/写法，逗号分隔，例如：愈战愈勇, 愈战" class="alias-input" />
+          <el-input v-model="item.name" placeholder="规范属性名，例如：愈战愈勇" class="name-input" />
+          <div class="alias-box alias-input">
+            <el-tag
+              v-for="(alias, ai) in item.aliases"
+              :key="alias"
+              size="small"
+              closable
+              @close="removeAlias(item, ai)"
+            >{{ alias }}</el-tag>
+            <el-input
+              v-model="item.aliasInput"
+              size="small"
+              class="alias-new"
+              placeholder="输入别名，回车添加"
+              @keydown.enter.prevent="commitAlias(item)"
+              @blur="commitAlias(item)"
+              @paste="onAliasPaste($event, item)"
+            />
+          </div>
           <el-button link type="danger" :disabled="form.top1.length <= 1" @click="removeAttr('top1', idx)">删除</el-button>
         </div>
         <el-button size="small" plain @click="addAttr('top1')">+ 添加 top1 属性</el-button>
@@ -35,9 +58,31 @@
 
       <h3>top2 属性</h3>
       <div class="tier-box">
+        <div class="attr-head">
+          <span class="name-col">规范名</span>
+          <span class="alias-col">别名</span>
+          <span class="op-col">操作</span>
+        </div>
         <div v-for="(item, idx) in form.top2" :key="`top2-${idx}`" class="attr-row">
-          <el-input v-model="item.name" placeholder="规范属性名" class="name-input" />
-          <el-input v-model="item.aliases" placeholder="别名/写法，逗号分隔，例如：雷, 雷系, 雷系强化" class="alias-input" />
+          <el-input v-model="item.name" placeholder="规范属性名，例如：雷系" class="name-input" />
+          <div class="alias-box alias-input">
+            <el-tag
+              v-for="(alias, ai) in item.aliases"
+              :key="alias"
+              size="small"
+              closable
+              @close="removeAlias(item, ai)"
+            >{{ alias }}</el-tag>
+            <el-input
+              v-model="item.aliasInput"
+              size="small"
+              class="alias-new"
+              placeholder="输入别名，回车添加"
+              @keydown.enter.prevent="commitAlias(item)"
+              @blur="commitAlias(item)"
+              @paste="onAliasPaste($event, item)"
+            />
+          </div>
           <el-button link type="danger" :disabled="form.top2.length <= 1" @click="removeAttr('top2', idx)">删除</el-button>
         </div>
         <el-button size="small" plain @click="addAttr('top2')">+ 添加 top2 属性</el-button>
@@ -153,11 +198,13 @@ function applyConfig(config) {
   const aliases = config.aliases || {}
   form.top1 = (config.top1_names || []).map((name) => ({
     name,
-    aliases: (aliases[name] || []).join(', '),
+    aliases: (aliases[name] || []).filter((x) => x !== name),
+    aliasInput: '',
   }))
   form.top2 = (config.top2_names || []).map((name) => ({
     name,
-    aliases: (aliases[name] || []).join(', '),
+    aliases: (aliases[name] || []).filter((x) => x !== name),
+    aliasInput: '',
   }))
   form.suffix_rules = (config.suffix_rules || []).join(', ')
   form.threshold = Number(config.top2_to_top1_threshold || 3)
@@ -166,12 +213,24 @@ function applyConfig(config) {
 function buildPayload() {
   const aliases = {}
   const names = new Set()
+  const aliasOwner = new Map()
   for (const item of [...form.top1, ...form.top2]) {
     const name = String(item.name || '').trim()
     if (!name) throw new Error('属性名不能为空')
     if (names.has(name)) throw new Error(`属性名重复：${name}`)
     names.add(name)
-    aliases[name] = splitList(item.aliases)
+    const list = []
+    for (const raw of item.aliases || []) {
+      const alias = String(raw || '').trim()
+      if (!alias || alias === name || list.includes(alias)) continue
+      const owner = aliasOwner.get(alias)
+      if (owner && owner !== name) {
+        throw new Error(`别名「${alias}」同时归属「${owner}」和「${name}」，请只保留一处`)
+      }
+      aliasOwner.set(alias, name)
+      list.push(alias)
+    }
+    aliases[name] = list
   }
   return {
     top1_names: form.top1.map((x) => x.name.trim()),
@@ -245,11 +304,37 @@ async function runTrial() {
 }
 
 function addAttr(tier) {
-  form[tier].push({ name: '', aliases: '' })
+  form[tier].push({ name: '', aliases: [], aliasInput: '' })
 }
 
 function removeAttr(tier, idx) {
   if (form[tier].length > 1) form[tier].splice(idx, 1)
+}
+
+function addAliases(item, values) {
+  const name = String(item.name || '').trim()
+  for (const raw of values) {
+    const alias = String(raw || '').trim()
+    if (alias && alias !== name && !item.aliases.includes(alias)) item.aliases.push(alias)
+  }
+}
+
+function commitAlias(item) {
+  const values = splitList(item.aliasInput)
+  if (!values.length) return
+  addAliases(item, values)
+  item.aliasInput = ''
+}
+
+function removeAlias(item, idx) {
+  item.aliases.splice(idx, 1)
+}
+
+function onAliasPaste(event, item) {
+  const text = (event.clipboardData || window.clipboardData)?.getData('text') || ''
+  if (!text) return
+  event.preventDefault()
+  addAliases(item, splitList(text))
 }
 
 function levelType(level) {
@@ -262,11 +347,18 @@ function formatTime(v) {
 }
 
 function changeLines(changes) {
-  return Object.entries(changes || {}).map(([key, v]) => {
+  const lines = []
+  for (const [key, v] of Object.entries(changes || {})) {
+    if (key === 'alias_changes') {
+      lines.push(...(v.items || []).map((item) => `别名：${item}`))
+      continue
+    }
+    if (key === 'aliases' && changes.alias_changes) continue
     const before = typeof v.before === 'object' ? JSON.stringify(v.before) : v.before
     const after = typeof v.after === 'object' ? JSON.stringify(v.after) : v.after
-    return `${LABELS[key] || key}: ${before} → ${after}`
-  })
+    lines.push(`${LABELS[key] || key}: ${before} → ${after}`)
+  }
+  return lines
 }
 
 onMounted(load)
@@ -280,9 +372,16 @@ onMounted(load)
 .block { margin: 12px 0; }
 h3 { margin: 20px 0 10px; font-size: 15px; }
 .tier-box { border: 1px solid #ebeef5; border-radius: 6px; padding: 12px; }
+.attr-head { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; color: #909399; font-size: 12px; }
+.name-col { width: 200px; }
+.alias-col { flex: 1; min-width: 260px; }
+.op-col { width: 48px; }
 .attr-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
 .name-input { width: 200px; }
 .alias-input { flex: 1; min-width: 260px; }
+.alias-box { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; min-height: 32px; padding: 3px 8px; border: 1px solid #dcdfe6; border-radius: 4px; background: #fff; }
+.alias-new { width: 150px; }
+.alias-new :deep(.el-input__wrapper) { box-shadow: none; padding: 0; }
 .form { max-width: 760px; }
 .trial { background: #fafafa; }
 .trial-body { display: flex; gap: 8px; flex-wrap: wrap; }

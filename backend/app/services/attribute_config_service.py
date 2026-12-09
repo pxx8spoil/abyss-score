@@ -79,6 +79,7 @@ def _validate(payload: dict) -> dict:
     if not isinstance(raw_aliases, dict):
         raise ValueError("aliases 必须是 {规范属性: [别名]} 的对象")
     aliases: dict[str, list[str]] = {name: [name] for name in top1 + top2}
+    alias_owner: dict[str, str] = {}
     for canonical, variants in raw_aliases.items():
         name = str(canonical).strip()
         if not name:
@@ -86,6 +87,14 @@ def _validate(payload: dict) -> dict:
         if name not in known:
             raise ValueError(f"别名归属的属性不存在：{name}")
         for value in _as_name_list(variants, f"{name} 的别名", allow_empty=True):
+            if value == name:
+                continue
+            if value in known:
+                raise ValueError(f"别名「{value}」与规范名重复，请换一个写法")
+            owner = alias_owner.get(value)
+            if owner and owner != name:
+                raise ValueError(f"别名「{value}」同时归属「{owner}」和「{name}」，请只保留一处")
+            alias_owner[value] = name
             if value not in aliases[name]:
                 aliases[name].append(value)
 
@@ -163,6 +172,21 @@ def _sync_forecast_settings_flags(db: Session, threshold: int) -> None:
     row.top2_three_to_top1 = threshold == 3
 
 
+def _alias_change_items(before: dict, after: dict) -> list[str]:
+    """生成“某属性新增/删除哪些别名”的可读日志。"""
+    items: list[str] = []
+    for canonical in sorted(set(before) | set(after)):
+        old = set(before.get(canonical) or []) - {canonical}
+        new = set(after.get(canonical) or []) - {canonical}
+        added = sorted(new - old)
+        removed = sorted(old - new)
+        if added:
+            items.append(f"{canonical} 新增别名：{'、'.join(added)}")
+        if removed:
+            items.append(f"{canonical} 删除别名：{'、'.join(removed)}")
+    return items
+
+
 def update_config(db: Session, payload: dict, changed_by: str = "admin") -> dict:
     """校验并保存属性配置，写一条变更日志；阈值同步到规则配置的旧开关。"""
     payload = {k: v for k, v in payload.items() if k != "updated_by"}
@@ -180,6 +204,9 @@ def update_config(db: Session, payload: dict, changed_by: str = "admin") -> dict
         for key in EDITABLE_KEYS
         if before[key] != normalized[key]
     }
+    alias_items = _alias_change_items(before["aliases"], normalized["aliases"])
+    if alias_items:
+        changes["alias_changes"] = {"items": alias_items}
     if changes:
         for key, value in normalized.items():
             setattr(row, key, value)

@@ -77,8 +77,13 @@ def _strip_suffix(token: str, suffixes: list[str]) -> str:
     return token
 
 
-def _canonical_token(token: str, aliases: dict[str, str], suffixes: list[str]) -> str | None:
-    """单个词元 -> 规范属性；无法识别返回 None，不做猜测。"""
+def _canonical_token(
+    token: str,
+    aliases: dict[str, str],
+    suffixes: list[str],
+    known: set[str] | None = None,
+) -> str | None:
+    """单个词元 -> 规范属性；优先精确规范名，其次别名。"""
     t = _clean_token(token)
     if not t:
         return None
@@ -87,9 +92,13 @@ def _canonical_token(token: str, aliases: dict[str, str], suffixes: list[str]) -
     if stripped and stripped != t:
         candidates.append(stripped)
     for cand in candidates:
+        if known and cand in known:
+            return cand
         if cand in aliases:
             return aliases[cand]
         # 去掉“系”后缀差异：雷/雷系、风/风系
+        if cand.endswith("系") and known and cand[:-1] in known:
+            return cand[:-1]
         if cand.endswith("系") and cand[:-1] in aliases:
             return aliases[cand[:-1]]
     return None
@@ -109,13 +118,14 @@ def split_attribute(raw: str | None, top2_rules: dict | None = None, tier: dict 
             "top2_count": 0,
         }
     _top1, top2, aliases, suffixes = _tier_parts(tier)
+    known = _top1 | top2
     s = unicodedata.normalize("NFKC", str(raw)).strip()
     s = _PAREN_RE.sub("", s)
     tokens = [t for t in _SPLIT_RE.split(s) if t.strip()]
     components: list[str] = []
     unrecognized: list[str] = []
     for token in tokens:
-        canonical = _canonical_token(token, aliases, suffixes)
+        canonical = _canonical_token(token, aliases, suffixes, known)
         if canonical is None:
             unrecognized.append(token.strip())
         elif canonical not in components:
