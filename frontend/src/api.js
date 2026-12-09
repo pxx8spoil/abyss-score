@@ -148,6 +148,13 @@ export const apiForecastAttributes = () => http.get('/admin/forecast/attributes'
 export const apiUpdateForecastAttributes = (payload) => http.put('/admin/forecast/attributes', payload)
 export const apiPreviewForecastAttribute = (payload) => http.post('/admin/forecast/attributes/preview', payload)
 
+// Agent 推断（大模型）
+export const apiAgentModels = () => http.get('/admin/forecast/agent/models')
+export const apiAgentRun = (payload) => http.post('/admin/forecast/agent/run', payload, { timeout: 240000 })
+export const apiAgentHistory = (params) => http.get('/admin/forecast/agent/history', { params })
+export const apiAgentPrompt = () => http.get('/admin/forecast/agent/prompt')
+export const apiSaveAgentPrompt = (payload) => http.put('/admin/forecast/agent/prompt', payload)
+
 // member
 export const apiPublicResults = (roundId) => http.get('/member/results/public', { params: { round_id: roundId } })
 export const apiMemberAbyssTable = (roundId) => http.get('/member/abyss-table', { params: { round_id: roundId } })

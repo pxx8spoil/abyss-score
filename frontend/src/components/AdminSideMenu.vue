@@ -89,6 +89,7 @@ const menuGroups = [
       { path: '/admin/forecast/settings', icon: 'Setting', label: '规则配置', adminOnly: true },
       { path: '/admin/forecast/bosses', icon: 'Avatar', label: '赛季 Boss 名单', adminOnly: true },
       { path: '/admin/forecast/attributes', icon: 'PriceTag', label: '属性配置', adminOnly: true },
+      { path: '/admin/forecast/agent', icon: 'MagicStick', label: 'Agent 推断', adminOnly: true },
     ],
   },
 ]

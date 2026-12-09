@@ -744,6 +744,69 @@ def list_forecast_records(
         raise HTTPException(400, str(e))
 
 
+# ===== Agent 推断（大模型，与规则引擎并排对比）=====
+@admin_router.get("/forecast/agent/models")
+def get_agent_models(db: Session = Depends(get_db)):
+    """可用模型列表（只返回启用项），has_key 表示对应环境变量是否已配置。"""
+    from app.services import agent_forecast_service
+    return agent_forecast_service.list_models(db)
+
+
+@admin_router.post("/forecast/agent/run")
+def run_agent_forecast(payload: dict, db: Session = Depends(get_db)):
+    """用大模型基于同一批历史数据推断，并与规则引擎结论对比。
+
+    payload: {round_id, attribute_raw, model_id, created_by?}
+    """
+    from app.services import agent_forecast_service
+    if payload.get("round_id") is None:
+        raise HTTPException(400, "缺少 round_id")
+    if payload.get("model_id") in (None, ""):
+        raise HTTPException(400, "缺少 model_id")
+    try:
+        return agent_forecast_service.run_agent_forecast(
+            db,
+            round_id=int(payload["round_id"]),
+            attribute_raw=payload.get("attribute_raw"),
+            model_id=payload["model_id"],
+            created_by=payload.get("created_by") or "admin",
+        )
+    except agent_forecast_service.AgentError as e:
+        raise HTTPException(e.status_code, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@admin_router.get("/forecast/agent/history")
+def list_agent_forecast_history(
+    page: int = 1,
+    page_size: int = 20,
+    db: Session = Depends(get_db),
+):
+    """Agent 推断历史（分页，新→旧）。"""
+    from app.services import agent_forecast_service
+    return agent_forecast_service.list_agent_history(db, page=page, page_size=page_size)
+
+
+@admin_router.get("/forecast/agent/prompt")
+def get_agent_prompt(db: Session = Depends(get_db)):
+    """当前生效提示词、历史版本与默认内容。"""
+    from app.services import agent_forecast_service
+    return agent_forecast_service.get_prompt_payload(db)
+
+
+@admin_router.put("/forecast/agent/prompt")
+def save_agent_prompt(payload: dict, db: Session = Depends(get_db)):
+    """保存为新版本；传 rollback_version 可把历史版本复制为最新版本。"""
+    from app.services import agent_forecast_service
+    try:
+        return agent_forecast_service.save_prompt_version(
+            db, payload, updated_by=payload.get("updated_by") or "admin"
+        )
+    except agent_forecast_service.AgentError as e:
+        raise HTTPException(e.status_code, str(e))
+
+
 # ===== 属性等级 / 别名配置 =====
 @admin_router.get("/forecast/attributes")
 def get_attribute_config(db: Session = Depends(get_db)):

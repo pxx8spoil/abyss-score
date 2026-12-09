@@ -19,6 +19,7 @@ from app.models.talisman_forecast import TalismanForecast, TalismanForecastFeedb
 from app.models.forecast_settings import ForecastSettings, ForecastSettingsLog
 from app.models.attribute_tier_config import AttributeTierConfig, AttributeTierConfigLog
 from app.models.round_attribute_log import RoundAttributeLog
+from app.models.agent_forecast import AgentForecast, AgentModelConfig, AgentPromptTemplate
 
 __all__ = [
     "Squad",
@@ -46,4 +47,7 @@ __all__ = [
     "AttributeTierConfig",
     "AttributeTierConfigLog",
     "RoundAttributeLog",
+    "AgentModelConfig",
+    "AgentPromptTemplate",
+    "AgentForecast",
 ]

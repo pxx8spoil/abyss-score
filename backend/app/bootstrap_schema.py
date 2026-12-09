@@ -148,12 +148,13 @@ def run_bootstrap() -> dict:
 
 def _ensure_config_defaults() -> None:
     """配置表为空时写入默认行；幂等，不覆盖已有配置。"""
-    from app.services import attribute_config_service, forecast_settings_service
+    from app.services import agent_forecast_service, attribute_config_service, forecast_settings_service
 
     db = SessionLocal()
     try:
         forecast_settings_service.ensure_defaults(db)
         attribute_config_service.ensure_defaults(db)
+        agent_forecast_service.ensure_defaults(db)
         _log("config defaults ensured")
     finally:
         db.close()
