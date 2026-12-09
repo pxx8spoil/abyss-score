@@ -36,14 +36,24 @@ DEFAULT_THRESHOLD = 3
 DEFAULT_TOP1_SCORE = 3
 DEFAULT_TOP2_SCORE = 1
 DEFAULT_TIER_RULES = [
-    {"name": "top0", "rank": 0, "score_min": 6, "score_max": 999},
-    {"name": "top1", "rank": 1, "score_min": 5, "score_max": 5},
-    {"name": "top2", "rank": 2, "score_min": 4, "score_max": 4},
-    {"name": "top3", "rank": 3, "score_min": 3, "score_max": 3},
-    {"name": "top4", "rank": 4, "score_min": 2, "score_max": 2},
-    {"name": "top5", "rank": 5, "score_min": 1, "score_max": 1},
-    {"name": "other", "rank": 6, "score_min": 0, "score_max": 0, "fallback": True},
+    {"name": "SS+", "rank": 0, "score_min": 6, "score_max": 999},
+    {"name": "SS", "rank": 1, "score_min": 5, "score_max": 5},
+    {"name": "S", "rank": 2, "score_min": 4, "score_max": 4},
+    {"name": "A", "rank": 3, "score_min": 3, "score_max": 3},
+    {"name": "B", "rank": 4, "score_min": 2, "score_max": 2},
+    {"name": "C", "rank": 5, "score_min": 1, "score_max": 1},
+    {"name": "D", "rank": 6, "score_min": 0, "score_max": 0, "fallback": True},
 ]
+# 旧分值制档名 → 新档名，用于已有配置的一次性迁移
+TIER_NAME_MIGRATION = {
+    "top0": "SS+",
+    "top1": "SS",
+    "top2": "S",
+    "top3": "A",
+    "top4": "B",
+    "top5": "C",
+    "other": "D",
+}
 DEFAULT_MIN_SAMPLES_PER_TIER = 8
 # 分值制默认纳入目标档上下各一档（±1）；legacy 不生效，始终严格同档
 DEFAULT_LEVEL_WINDOW = 1
@@ -125,13 +135,14 @@ def _canonical_token(
 
 def split_attribute(raw: str | None, top2_rules: dict | None = None, tier: dict | None = None) -> dict:
     """拆分复合属性，返回规范词元、等级和无法识别的原始词元。"""
+    no_level = "D" if level_scheme(tier) == "multi_tier" else "other"
     if not raw:
         return {
             "raw": raw,
             "components": [],
             "unrecognized": [],
             "canonical": "other",
-            "level": "other",
+            "level": no_level,
             "note": None,
             "recognized": False,
             "top2_count": 0,
@@ -158,7 +169,7 @@ def split_attribute(raw: str | None, top2_rules: dict | None = None, tier: dict 
             "components": [],
             "unrecognized": unrecognized,
             "canonical": "other",
-            "level": "other",
+            "level": no_level,
             "note": None,
             "recognized": False,
             "top2_count": 0,
@@ -205,7 +216,7 @@ def normalize_attribute(
 ) -> dict:
     """返回 {canonical, level, note, recognized, components, unrecognized, raw}。"""
     info = split_attribute(raw, top2_rules, tier=tier)
-    info["recognized"] = info["level"] != "other"
+    info["recognized"] = bool(info.get("components")) and info["level"] != "other"
     return info
 
 

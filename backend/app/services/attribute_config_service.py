@@ -37,7 +37,7 @@ DEFAULT_CONFIG = {
     # 旧规则开关：top2 折算 top1；保留但默认关闭
     "fold_top2_enabled": False,
     "top2_to_top1_threshold": attributes.DEFAULT_THRESHOLD,
-    # 等级方案：legacy = 旧 top1/top2/other；multi_tier = 分值制 top0~top5/other
+    # 等级方案：legacy = 旧 top1/top2/other；multi_tier = 分值制 SS+/SS/S/A/B/C/D
     "level_scheme": "legacy",
     # 分值权重与分档区间；游戏最多 3 个属性，分值上限 7
     "top1_score": attributes.DEFAULT_TOP1_SCORE,
@@ -203,7 +203,7 @@ def _validate_tier_rules(value) -> list[dict]:
         raise ValueError("tier_rules 至少需要一条非兜底规则")
     if not any(r["fallback"] for r in rules):
         rules.append({
-            "name": "other",
+            "name": "D",
             "rank": max(ranks) + 1,
             "score_min": 0,
             "score_max": 0,
@@ -245,10 +245,51 @@ def _ensure_new_fields(db: Session, row: AttributeTierConfig) -> AttributeTierCo
     return row
 
 
+def _migrate_tier_names(db: Session, row: AttributeTierConfig) -> AttributeTierConfig:
+    """把旧分值制档名迁移为 SS+/SS/S/A/B/C/D（幂等，只改名称并重排）。"""
+    rules = row.tier_rules
+    if not isinstance(rules, list) or not rules:
+        return row
+    if not any(
+        isinstance(rule, dict) and rule.get("name") in attributes.TIER_NAME_MIGRATION
+        for rule in rules
+    ):
+        return row
+    before = copy.deepcopy(rules)
+    migrated: list = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            migrated.append(rule)
+            continue
+        item = dict(rule)
+        if item.get("name") in attributes.TIER_NAME_MIGRATION:
+            item["name"] = attributes.TIER_NAME_MIGRATION[item["name"]]
+        migrated.append(item)
+    migrated.sort(key=lambda r: int(r.get("rank", 999)) if isinstance(r, dict) else 999)
+    row.tier_rules = migrated
+    row.updated_by = "system:migration"
+    row.updated_at = datetime.now()
+    db.add(AttributeTierConfigLog(
+        changed_by="system:migration",
+        before_json={"tier_rules": before},
+        after_json={"tier_rules": migrated},
+        changes_json={
+            "tier_rules": {
+                "before": [r.get("name") for r in before if isinstance(r, dict)],
+                "after": [r.get("name") for r in migrated if isinstance(r, dict)],
+                "note": "分值制档名迁移：top0→SS+、top1→SS、top2→S、top3→A、top4→B、top5→C、other→D",
+            }
+        },
+    ))
+    db.commit()
+    db.refresh(row)
+    return row
+
+
 def ensure_defaults(db: Session) -> AttributeTierConfig:
     row = db.get(AttributeTierConfig, 1)
     if row is not None:
-        return _ensure_new_fields(db, row)
+        return _migrate_tier_names(db, _ensure_new_fields(db, row))
     try:
         row = AttributeTierConfig(
             id=1,
@@ -270,6 +311,8 @@ def get_config(db: Session, create: bool = True) -> dict:
     row = db.get(AttributeTierConfig, 1)
     if row is None and create:
         row = ensure_defaults(db)
+    elif row is not None:
+        row = _migrate_tier_names(db, _ensure_new_fields(db, row))
     return _row_dict(row) if row is not None else defaults()
 
 

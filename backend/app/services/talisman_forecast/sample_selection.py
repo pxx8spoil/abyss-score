@@ -91,7 +91,7 @@ class _Context:
         self.target_season_id = target_season_id
         self.attribute = attribute if attribute and attribute != "other" else None
         self.attribute_set = attribute_components(self.attribute)
-        self.level = level if level and level != "other" else None
+        self.level = level if level and level not in ("other", "D") else None
         self.delta = float(delta or 0.0)
         self.configs = configs
         self.infos = infos

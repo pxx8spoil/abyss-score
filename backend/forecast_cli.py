@@ -267,12 +267,14 @@ def cmd_selftest(db, args) -> int:
     if a4["canonical"] != "风系+雷系" or len(a4["unrecognized"]) != 0:
         errors.append(f"强化后缀变体归一异常：{a4}")
     score_tier = {"level_scheme": "multi_tier"}
-    if attributes.normalize_attribute("愈战愈勇+忍术", tier=score_tier)["level"] != "top0":
-        errors.append("分值制：2 top1 应归 top0")
-    if attributes.normalize_attribute("愈战愈勇+忍术+雷系", tier=score_tier)["level"] != "top0":
-        errors.append("分值制：2 top1 + 1 top2 应归 top0")
-    if attributes.normalize_attribute("雷+水+风", tier=score_tier)["level"] != "top3":
-        errors.append("分值制：3 top2 应归 top3")
+    if attributes.normalize_attribute("愈战愈勇+忍术", tier=score_tier)["level"] != "SS+":
+        errors.append("分值制：2 top1 应归 SS+")
+    if attributes.normalize_attribute("愈战愈勇+忍术+雷系", tier=score_tier)["level"] != "SS+":
+        errors.append("分值制：2 top1 + 1 top2 应归 SS+")
+    if attributes.normalize_attribute("雷+水+风", tier=score_tier)["level"] != "A":
+        errors.append("分值制：3 top2（3 分）应归 A")
+    if attributes.normalize_attribute("风系强化 水系强化", tier=score_tier)["level"] != "B":
+        errors.append("分值制：2 top2（2 分）应归 B")
     overflow = attributes.normalize_attribute("雷+水+风+火", tier=score_tier)
     if not overflow["overflow"] or "超出上限" not in (overflow["overflow_message"] or ""):
         errors.append(f"超过 3 个属性应返回 overflow：{overflow}")

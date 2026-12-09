@@ -100,10 +100,10 @@
       <el-form label-width="160px" class="form">
         <el-form-item label="等级方案">
           <el-select v-model="form.level_scheme" style="width: 260px">
-            <el-option label="legacy：top1 / top2 / other" value="legacy" />
-            <el-option label="multi_tier：分值制 top0 ~ top5" value="multi_tier" />
+            <el-option label="旧方案（三档：top1 / top2 / other）" value="legacy" />
+            <el-option label="分值制（SS+ / SS / S / A / B / C / D）" value="multi_tier" />
           </el-select>
-          <div class="tip">分值制按 top1 / top2 数量加权求和，任意组件组合都能落档；游戏最多 3 个属性，分值上限 7。</div>
+          <div class="tip">旧方案仅有三档；分值制按 top1 / top2 数量加权求和，任意组件组合都能落档；游戏最多 3 个属性，分值上限 7。</div>
         </el-form-item>
         <el-form-item label="top2 折算 top1">
           <el-switch v-model="form.fold_top2_enabled" active-text="启用" inactive-text="关闭" />
@@ -112,7 +112,7 @@
             <el-option label="2 个及以上 top2 → top1" :value="2" />
             <el-option label="1 个 top2 → top1" :value="1" />
           </el-select>
-          <div class="tip">旧规则仅对 legacy 方案生效，默认关闭；分值制已把「3 个 top2」表达为 top3，不需要折算。</div>
+          <div class="tip">旧规则仅对旧方案生效，默认关闭；分值制已把「3 个 top2」表达为 A 档，不需要折算。</div>
         </el-form-item>
         <el-form-item label="分值权重">
           <span class="tip">1 个 top1 =</span>
@@ -167,7 +167,7 @@
         </el-table-column>
       </el-table>
       <div class="tip" style="margin-top: 6px">
-        默认分档：top0 ≥6 分（2 top1，或 2 top1 + 1 top2）；top1=5；top2=4；top3=3；top4=2；top5=1；other=0。
+        默认分档：SS+ ≥6 分（2 top1，或 2 top1 + 1 top2）；SS=5；S=4；A=3；B=2；C=1；D=0（兜底）。
       </div>
 
       <h3>试算</h3>
@@ -187,6 +187,7 @@
           <div>
             <span class="tip">等级：</span>
             <el-tag :type="levelType(trialResult.level)" size="small">{{ trialResult.level }}</el-tag>
+            <span class="tip">{{ trialResult.level_scheme === 'legacy' ? '旧方案（三档）' : '分值制' }}</span>
             <span class="tip">分值：</span>{{ trialResult.score ?? '—' }} 分
             <span v-if="trialResult.note" class="fold-note">{{ trialResult.note }}</span>
           </div>
@@ -455,12 +456,16 @@ function onAliasPaste(event, item) {
 
 function levelType(level) {
   return {
-    top0: 'danger',
+    'SS+': 'danger',
+    SS: 'danger',
+    S: 'warning',
+    A: 'success',
+    B: 'info',
+    C: 'info',
+    D: 'info',
+    // 旧方案三档
     top1: 'warning',
     top2: 'success',
-    top3: 'info',
-    top4: 'info',
-    top5: 'info',
     other: 'info',
   }[level] || 'info'
 }

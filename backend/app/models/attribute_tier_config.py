@@ -28,7 +28,7 @@ class AttributeTierConfig(Base):
     level_scheme: Mapped[str] = mapped_column(String(16), nullable=False, default="legacy")
     top1_score: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
     top2_score: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
-    # [{"name": "top0", "rank": 0, "score_min": 6, "score_max": 999}, ...]
+    # [{"name": "SS+", "rank": 0, "score_min": 6, "score_max": 999}, ...]
     tier_rules: Mapped[list] = mapped_column(JSON, nullable=False)
     min_samples_per_tier: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
     # 分值制样本池默认窗口：目标档 ±N 档纳入；0=严格同档，legacy 不生效

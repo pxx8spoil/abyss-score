@@ -26,8 +26,11 @@
       </div>
       <div v-if="preview" class="attr-preview">
         <template v-if="preview.recognized">
-          <el-tag size="small" :type="preview.level === 'top0' || preview.level === 'top1' ? 'danger' : 'success'">{{ preview.canonical }}</el-tag>
-          <span class="tip">等级 {{ preview.level_label || preview.level }} · 分值 {{ preview.score ?? '—' }}</span>
+          <el-tag size="small" :type="['SS+', 'SS', 'S'].includes(preview.level) ? 'danger' : 'success'">{{ preview.canonical }}</el-tag>
+          <span class="tip">
+            等级 {{ preview.level_label || preview.level }} · 分值 {{ preview.score ?? '—' }}
+            <template v-if="preview.level_scheme === 'legacy'"> · 旧方案（三档）</template>
+          </span>
           <span v-if="preview.folded" class="tip">· 已触发折算：{{ preview.note }}</span>
           <span v-if="!preview.overflow && preview.level_scheme === 'multi_tier' && preview.level !== 'other'" class="tip">
             · 窗口 ±{{ preview.level_window_default }}
@@ -112,6 +115,12 @@
           <el-descriptions-item label="规范属性">{{ forecast.attribute }}</el-descriptions-item>
           <el-descriptions-item label="等级">
             <el-tag size="small">{{ forecast.attribute_level }}</el-tag>
+            <el-tag size="small" type="info" effect="plain" style="margin-left: 6px">
+              {{ forecast.level_scheme === 'legacy' ? '旧方案（三档）' : '分值制' }}
+            </el-tag>
+            <span v-if="forecast.attribute_score !== undefined && forecast.attribute_score !== null" class="tip">
+              · {{ forecast.attribute_score }} 分
+            </span>
           </el-descriptions-item>
           <el-descriptions-item label="折算说明">{{ forecast.attribute_note || '—' }}</el-descriptions-item>
           <el-descriptions-item label="强度修正">

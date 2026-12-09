@@ -387,7 +387,7 @@ def compare_level_schemes(db: Session, high_cost_mode: str | None = None) -> dic
     relax = {name: results[name]["level_relaxation"] for name in configs}
 
     a, b, c = metrics["A_strict"], metrics["B_window1"], metrics["C_legacy"]
-    key_levels = ["top0", "top1", "top2", "top3", "top4", "top5"]
+    key_levels = ["SS+", "SS", "S", "A", "B", "C"]
     thin_levels = [name for name in key_levels if int(counts["B_window1"].get(name, 0)) < 5]
     relax_rate = relax["B_window1"].get("relaxed_fold_rate")
 
