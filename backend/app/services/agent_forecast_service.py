@@ -15,6 +15,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import date, datetime
+from statistics import median
 
 from sqlalchemy.orm import Session
 
@@ -23,7 +24,7 @@ from app.core.database import SessionLocal
 from app.models.abyss_round import AbyssRound
 from app.models.agent_forecast import AgentForecast, AgentModelConfig, AgentPromptTemplate
 from app.models.season import Season
-from app.services import attribute_config_service, forecast_settings_service
+from app.services import attribute_config_service, forecast_settings_service, layer_config_service
 from app.services.talisman_forecast import attributes
 from app.services.talisman_forecast.constants import (
     DEFAULT_HIGH_LAYER_START,
@@ -33,6 +34,7 @@ from app.services.talisman_forecast.constants import (
     DEFAULT_TARGET_DEATHS,
     FAILURE_COUNT,
     FORECAST_MAX_LAYER,
+    LAYERS,
     LOW_LAYER_MINUTES,
     LOW_LAYER_START,
     MAX_TOTAL_MINUTES,
@@ -47,6 +49,8 @@ MAX_LAYERS_PER_ROUND = 12
 MAX_MODEL_WORKERS = max(1, int(os.getenv("ABYSS_AGENT_MAX_WORKERS", "4")))
 _AGENT_SEMAPHORE = threading.BoundedSemaphore(MAX_MODEL_WORKERS)
 ALLOWED_ATTEMPTS = ("1次", "1.5次", "2次")
+RETRY_MAX_TOKENS = 16384
+RETRY_INSTRUCTION = "直接输出 JSON 结果，不要输出推理过程，不要解释"
 
 PROVIDERS = ("dashscope", "openai-compatible")
 
@@ -97,9 +101,18 @@ def _default_models() -> list[dict]:
             "api_key_env": "DASHSCOPE_API_KEY",
             "enabled": True,
             "is_default": True,
-            "params": {"temperature": 0.3, "top_p": 0.9, "max_tokens": 4096},
+            "params": {
+                "temperature": 0.3,
+                "top_p": 0.9,
+                "max_tokens": 4096,
+                "response_format": {"type": "json_object"},
+            },
             "sort_order": 1,
-            "note": "显示名 Qwen3.8-max；真实 model_id=qwen3.8-max（DashScope 实测可用）。",
+            "note": (
+                "显示名 Qwen3.8-max；真实 model_id=qwen3.8-max（DashScope 实测可用）；"
+                "reasoning token 计数口径与 max_tokens 不一致，实测 tokens_out 可达 8394；"
+                "已开启 response_format=json_object（实测支持）。"
+            ),
         },
         {
             "display_name": "Qwen4-max",
@@ -109,9 +122,18 @@ def _default_models() -> list[dict]:
             "api_key_env": "DASHSCOPE_API_KEY",
             "enabled": True,
             "is_default": False,
-            "params": {"temperature": 0.3, "top_p": 0.9, "max_tokens": 8192},
+            "params": {
+                "temperature": 0.3,
+                "top_p": 0.9,
+                "max_tokens": 12288,
+                "response_format": {"type": "json_object"},
+            },
             "sort_order": 2,
-            "note": "显示名 Qwen4-max；真实 model_id=qwen4-max（DashScope 实测可用，reasoning 模型需给足 max_tokens）。",
+            "note": (
+                "显示名 Qwen4-max；真实 model_id=qwen4-max（DashScope 实测可用）；"
+                "reasoning 模型，空正文会自动提额重试（上限 16384）；"
+                "已开启 response_format=json_object（实测支持）。"
+            ),
         },
     ]
 
@@ -129,13 +151,13 @@ def default_system_prompt() -> str:
 5. 时间模型：{LOW_LAYER_START}–{low_end} 层每层按 {LOW_LAYER_MINUTES:g} 分钟计（低层固定 {(abyss_min - LOW_LAYER_START) * LOW_LAYER_MINUTES:g} 分钟）；{abyss_min}–{DEFAULT_HIGH_LAYER_START} 层单次 {LOW_LAYER_MINUTES:g} 分钟；{DEFAULT_HIGH_LAYER_START + 1} 层及以后单次 2.5 分钟。1.5 次和 2 次统一按 5 分钟计。
 6. 单层三种打法：1 次 = 全员各打一次，额外失败 0；1.5 次 = 5 队打两次、5 队打一次，额外失败 0.5；2 次 = 全员各打两次，额外失败 1。补符用于补足当次伤害缺口。
 7. 属性分档：1 个 top1 属性 = 3 分，1 个 top2 = 1 分，其它 0 分；分值对应 SS+≥6、SS=5、S=4、A=3、B=2、C=1、D=0。属性越强，同层所需补符越少。
-8. 丢符规则：玩家在某层丢符后，按剩余血量与挑战次数反推满员伤害；历史样本已按 100 人归一。
+8. 系统已经根据历史数据算好 layer_metrics（每层的 boss_hp、talisman_damage、d1_full_team、attempts_estimate 等），你必须直接使用这些数值，不要重新推导血量或伤害。
 
 【输入结构】
-你会收到一个 JSON，包含 target（本周轮次与属性）、rule_engine_reference（现有规则引擎结论，含逐层方案 layers）、rule_layer_plan（规则引擎逐层方案参考）、historical_samples（按相关性挑选的历史周样本），可能包含 clipping_note 说明裁剪了什么。
+你会收到一个 JSON，包含 target（本周轮次与属性）、rule_engine_reference（现有规则引擎结论，含逐层方案 layers）、rule_layer_plan（规则引擎逐层方案参考）、layer_metrics（系统算好的逐层数值）、historical_samples（按相关性挑选的历史周样本），可能包含 clipping_note 说明裁剪了什么。
 
 【输出要求】
-只输出一个严格 JSON 对象，不要 markdown、不要代码块、不要额外文字。字段必须齐全：
+先给 JSON 结论，理由写在 reason 字段里，不要展开推导过程，不要输出推理过程，不要解释。只输出一个严格 JSON 对象，不要 markdown、不要代码块、不要额外文字。字段必须齐全：
 {{"top_layer": <整数，{int(app_settings.ABYSS_LAYER_MIN)} - {FORECAST_MAX_LAYER}>, "total_talismans": <整数，0 - 100>, "total_time_minutes": <数字，0 - {MAX_TOTAL_MINUTES:g}>, "failures_used": <数字，0 - {DEFAULT_MAX_FAILURES:g}>, "reason": "<不超过 200 字的中文理由>", "layers": [{{"layer": <整数>, "attempts": "1次|1.5次|2次", "talismans": <整数>, "hp_remaining": <数字>, "note": "<简短说明>"}}]}}
 
 逐层方案要求：
@@ -144,6 +166,7 @@ def default_system_prompt() -> str:
 - sum(layers 的 talismans) 必须等于 total_talismans（允许 ±1，但应尽量精确）。
 - 层数、总符、耗时、失败次数必须自洽；耗时按规则模型的时间口径估算。
 - 可以参考 rule_layer_plan，但允许根据历史样本做调整。
+- layer_metrics 已经由系统算好，直接使用，不要重新推导；每层 note 里引用你使用的 layer_metrics 数值（如 d1_full_team、attempts_estimate），便于核对。
 
 要求：
 - 必须在规则引擎结果基础上做小幅调整；没有充分依据时保持接近规则结果。
@@ -162,13 +185,19 @@ def default_data_note() -> str:
 
 # ===== 初始化 =====
 def ensure_defaults(db: Session) -> None:
-    """模型与提示词为空时写默认值；幂等，不覆盖已有配置。
+    """模型与提示词为空时写默认值；幂等，不覆盖用户主动修改。
 
     升级兼容：
-    - 两个内置模型的 max_tokens 至少提升到 4096（逐层方案需要更多输出）；
-    - 旧的内置提示词（updated_by=system）缺少 layers 要求时，自动生成新版本。
+    - 内置模型同步 max_tokens 默认值（Qwen4-max=12288）；
+    - 内置模型补开 response_format=json_object（实测 DashScope 两个模型均支持）；
+    - 内置模型 note 同步为最新的实测说明；
+    - 内置提示词（updated_by=system）缺少 v4 前置约束时，自动生成 v4 版本。
     """
-    existing = {m.model_id: m for m in db.query(AgentModelConfig).all()}
+    existing = {
+        m.model_id: m
+        for m in db.query(AgentModelConfig).all()
+        if (m.note or "").startswith("显示名")
+    }
     for item in _default_models():
         row = existing.get(item["model_id"])
         if row is None:
@@ -178,7 +207,11 @@ def ensure_defaults(db: Session) -> None:
         wanted = int(item["params"].get("max_tokens") or 0)
         if int(params.get("max_tokens") or 0) < wanted:
             params["max_tokens"] = wanted
-            row.params = params
+        if params.get("response_format") is None:
+            params["response_format"] = {"type": "json_object"}
+        row.params = params
+        if (row.note or "").startswith("显示名"):
+            row.note = item["note"]
     if db.query(AgentPromptTemplate).count() == 0:
         db.add(
             AgentPromptTemplate(
@@ -196,14 +229,20 @@ def ensure_defaults(db: Session) -> None:
             .order_by(AgentPromptTemplate.version.desc())
             .first()
         )
-        if active is not None and active.updated_by == "system" and "layers" not in (active.system_prompt or ""):
+        if (
+            active is not None
+            and active.updated_by == "system"
+            and "不要展开推导过程" not in (active.system_prompt or "")
+        ):
             max_version = db.query(AgentPromptTemplate).order_by(AgentPromptTemplate.version.desc()).first()
+            # 线上已有 v3，本次统一发布为 v4；本地只有 v2 时也直接发 v4，保持版本号一致。
+            next_version = max(max_version.version if max_version else 0, 3) + 1
             db.query(AgentPromptTemplate).filter(
                 AgentPromptTemplate.is_active == True  # noqa: E712
             ).update({AgentPromptTemplate.is_active: False})
             db.add(
                 AgentPromptTemplate(
-                    version=(max_version.version if max_version else 0) + 1,
+                    version=next_version,
                     system_prompt=default_system_prompt(),
                     data_note=default_data_note(),
                     is_active=True,
@@ -381,7 +420,13 @@ def _layer_minutes(layer: int, times: float, cfg: dict) -> float:
     return single if float(times) == 1.0 else float(cfg.get("multi_attempt_minutes", 5.0))
 
 
-def _weekly_samples(db: Session, round_id: int, canonical: str | None, level: str | None) -> tuple[list[dict], str]:
+def _weekly_samples(
+    db: Session,
+    round_id: int,
+    canonical: str | None,
+    level: str | None,
+    samples: list[dict] | None = None,
+) -> tuple[list[dict], str]:
     cfg = forecast_settings_service.get_settings(db)
     base_minutes = max(
         0.0,
@@ -393,7 +438,7 @@ def _weekly_samples(db: Session, round_id: int, canonical: str | None, level: st
     target_components = set(attributes.attribute_components(canonical)) if canonical else set()
 
     grouped: dict[int, list[dict]] = {}
-    for sample in reverse_all_samples(db)["samples"]:
+    for sample in (samples if samples is not None else reverse_all_samples(db)["samples"]):
         rid = int(sample["round_id"])
         if rid == round_id:
             continue
@@ -473,6 +518,115 @@ def _weekly_samples(db: Session, round_id: int, canonical: str | None, level: st
     return [item for _, _, item in kept], "；".join(notes) + "。"
 
 
+def _attempts_plan(raw: float | None) -> str | None:
+    if raw is None:
+        return None
+    if raw <= 1.0:
+        return "1次"
+    if raw <= 1.5:
+        return "1.5次"
+    return "2次"
+
+
+def _build_layer_metrics(
+    db: Session,
+    round_id: int,
+    canonical: str | None,
+    samples: list[dict],
+) -> tuple[list[dict], dict]:
+    """把目标轮每层的 Boss 血量、符伤害、满员 D1 预先算好，供模型直接使用。
+
+    D1 优先取目标轮实测（reverse_round_samples 的 d1_mid，已按 100 人归一）；
+    缺失时用同属性历史周同层 d1_mid 的中位数补，最后回退到全部历史周中位数。
+    """
+    configs = layer_config_service.get_effective_configs(db, round_id)
+    target_samples = [s for s in samples if int(s["round_id"]) == round_id]
+    target_by_layer = {int(s["layer"]): s for s in target_samples}
+    same_attr = [
+        s
+        for s in samples
+        if int(s["round_id"]) != round_id
+        and (canonical is None or s.get("attribute_canonical") == canonical)
+    ]
+    all_history = [s for s in samples if int(s["round_id"]) != round_id]
+
+    metrics: list[dict] = []
+    missing_config = 0
+    missing_d1 = 0
+    for layer in LAYERS:
+        if int(layer) > FORECAST_MAX_LAYER:
+            continue
+        cfg = configs.get(layer) or {}
+        boss_hp = int(cfg.get("boss_hp") or 0) or None
+        talisman_damage = int(cfg.get("talisman_damage") or 0) or None
+        if not boss_hp or not talisman_damage:
+            missing_config += 1
+
+        measured = target_by_layer.get(layer)
+        remaining_hp = float(measured["remaining_hp_wan"]) if measured else None
+
+        d1_full_team = None
+        d1_source = "missing"
+        if measured and measured.get("d1_mid"):
+            d1_full_team = float(measured["d1_mid"])
+            d1_source = "measured"
+        else:
+            pool_source = same_attr
+            pool = [
+                float(s["d1_mid"])
+                for s in pool_source
+                if int(s["layer"]) == layer and s.get("d1_mid")
+            ]
+            suffix = ""
+            if not pool:
+                pool_source = all_history
+                pool = [
+                    float(s["d1_mid"])
+                    for s in pool_source
+                    if int(s["layer"]) == layer and s.get("d1_mid")
+                ]
+                suffix = "(all)"
+            if pool:
+                d1_full_team = float(median(pool))
+                weeks = sorted(
+                    {
+                        s.get("week_key")
+                        for s in pool_source
+                        if int(s["layer"]) == layer and s.get("d1_mid")
+                    }
+                )
+                if len(weeks) == 1:
+                    d1_source = f"median_from_{weeks[0]}{suffix}"
+                else:
+                    d1_source = f"median_from_{len(weeks)}_weeks{suffix}"
+            else:
+                missing_d1 += 1
+
+        attempts_raw = None
+        if boss_hp and d1_full_team and d1_full_team > 0:
+            attempts_raw = round(boss_hp / d1_full_team, 2)
+        metrics.append(
+            {
+                "layer": layer,
+                "boss_hp": boss_hp,
+                "talisman_damage": talisman_damage,
+                "d1_full_team": round(d1_full_team, 2) if d1_full_team else None,
+                "d1_source": d1_source,
+                "attempts_estimate": attempts_raw,
+                "attempts_plan": _attempts_plan(attempts_raw),
+                "remaining_hp": remaining_hp,
+            }
+        )
+
+    summary = {
+        "layers_count": len(metrics),
+        "missing_config_layers": missing_config,
+        "missing_d1_layers": missing_d1,
+        "measured_layers": sum(1 for item in metrics if item["d1_source"] == "measured"),
+    }
+    return metrics, summary
+
+
 def _round_target(db: Session, rnd: AbyssRound, attribute_raw: str, canonical: str | None, level: str | None) -> dict:
     season = db.get(Season, rnd.season_id)
     return {
@@ -541,7 +695,12 @@ def _rule_snapshot(result: dict) -> dict:
 
 
 # ===== 调用模型 =====
-def _post_chat(model: AgentModelConfig, messages: list[dict], timeout: int) -> tuple[dict, int]:
+def _post_chat(
+    model: AgentModelConfig,
+    messages: list[dict],
+    timeout: int,
+    max_tokens_override: int | None = None,
+) -> tuple[dict, int]:
     key = (os.getenv(model.api_key_env or "") or "").strip()
     if not key:
         raise AgentKeyMissing(f"未配置环境变量 {model.api_key_env}，无法调用模型")
@@ -552,6 +711,8 @@ def _post_chat(model: AgentModelConfig, messages: list[dict], timeout: int) -> t
         for name, value in (model.params or {}).items()
         if name != "timeout_seconds"
     }
+    if max_tokens_override:
+        params["max_tokens"] = max_tokens_override
     body = {
         "model": model.model_id,
         "messages": messages,
@@ -798,6 +959,9 @@ def _mark_row_error(
     latency_ms: int | None = None,
     tokens_in: int | None = None,
     tokens_out: int | None = None,
+    finish_reason: str | None = None,
+    reasoning_tokens: int | None = None,
+    retry_count: int = 0,
 ) -> None:
     try:
         db.rollback()
@@ -815,6 +979,9 @@ def _mark_row_error(
         row.tokens_in = tokens_in
     if tokens_out is not None:
         row.tokens_out = tokens_out
+    row.finish_reason = finish_reason
+    row.reasoning_tokens = reasoning_tokens
+    row.retry_count = retry_count or 0
     row.finished_at = datetime.now()
     db.commit()
 
@@ -895,12 +1062,66 @@ def _task_payload(db: Session, row: AgentForecast | None) -> dict | None:
         "latency_ms": row.latency_ms,
         "tokens_in": row.tokens_in,
         "tokens_out": row.tokens_out,
+        "finish_reason": row.finish_reason,
+        "reasoning_tokens": row.reasoning_tokens,
+        "retry_count": row.retry_count or 0,
+        "max_tokens": (model.params or {}).get("max_tokens") if model else None,
         "error_type": row.error_type,
         "error": row.error,
         "raw_response": row.raw_response,
         "clipping_note": context.get("clipping_note"),
         "historical_samples": context.get("historical_samples") or [],
+        "layer_metrics": context.get("layer_metrics") or [],
+        "layer_metrics_summary": context.get("layer_metrics_summary") or {},
     }
+
+
+def _message_parts(data: dict) -> dict:
+    choices = data.get("choices") or []
+    if not choices:
+        return {
+            "content": "",
+            "reasoning": "",
+            "finish_reason": None,
+            "tokens_in": None,
+            "tokens_out": None,
+            "reasoning_tokens": None,
+        }
+    choice = choices[0] or {}
+    message = choice.get("message") or {}
+    content = message.get("content")
+    if isinstance(content, list):
+        content = "".join(
+            part.get("text", "") if isinstance(part, dict) else str(part) for part in content
+        )
+    content = str(content or "").strip()
+    reasoning = str(message.get("reasoning_content") or "")
+    usage = data.get("usage") or {}
+    details = usage.get("completion_tokens_details") or {}
+    reasoning_tokens = details.get("reasoning_tokens")
+    if reasoning_tokens is None:
+        reasoning_tokens = usage.get("reasoning_tokens")
+    return {
+        "content": content,
+        "reasoning": reasoning,
+        "finish_reason": choice.get("finish_reason"),
+        "tokens_in": usage.get("prompt_tokens"),
+        "tokens_out": usage.get("completion_tokens"),
+        "reasoning_tokens": reasoning_tokens,
+    }
+
+
+def _diag_suffix(parts: dict, max_tokens: int | None) -> str:
+    return (
+        "（"
+        f"finish_reason={parts.get('finish_reason')}, "
+        f"completion_tokens={parts.get('tokens_out')}, "
+        f"reasoning_tokens={parts.get('reasoning_tokens')}, "
+        f"content_len={len(parts.get('content') or '')}, "
+        f"reasoning_len={len(parts.get('reasoning') or '')}, "
+        f"max_tokens={max_tokens}"
+        "）"
+    )
 
 
 def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
@@ -912,6 +1133,9 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
     latency_ms = None
     tokens_in = None
     tokens_out = None
+    finish_reason = None
+    reasoning_tokens = None
+    retry_count = 0
     try:
         row.status = "running"
         row.started_at = datetime.now()
@@ -919,11 +1143,19 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
 
         rule_result = compute_forecast(db, rnd.id, attribute=ctx["attribute"], persist=False)
         rule = _rule_snapshot(rule_result)
-        weekly, clipping_note = _weekly_samples(db, rnd.id, ctx["canonical"], ctx["level"])
+        all_samples = reverse_all_samples(db)["samples"]
+        weekly, clipping_note = _weekly_samples(
+            db, rnd.id, ctx["canonical"], ctx["level"], samples=all_samples
+        )
+        layer_metrics, layer_metrics_summary = _build_layer_metrics(
+            db, rnd.id, ctx["canonical"], all_samples
+        )
         payload = {
             "target": _round_target(db, rnd, ctx["attribute"], ctx["canonical"], ctx["level"]),
             "rule_engine_reference": rule,
             "rule_layer_plan": rule.get("layers") or [],
+            "layer_metrics": layer_metrics,
+            "layer_metrics_summary": layer_metrics_summary,
             "historical_samples": weekly,
             "clipping_note": clipping_note,
         }
@@ -938,23 +1170,50 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
         db.commit()
 
         timeout = int((model.params or {}).get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
+        max_tokens = int((model.params or {}).get("max_tokens") or 0) or None
         data, latency_ms = _post_chat(model, messages, timeout)
-        usage = data.get("usage") or {}
-        tokens_in = usage.get("prompt_tokens")
-        tokens_out = usage.get("completion_tokens")
-        choices = data.get("choices") or []
-        if not choices:
-            raise AgentInvalidResponse("模型返回不合规：缺少 choices")
-        message = (choices[0] or {}).get("message") or {}
-        raw_text = message.get("content")
-        if isinstance(raw_text, list):
-            raw_text = "".join(
-                part.get("text", "") if isinstance(part, dict) else str(part) for part in raw_text
+        parts = _message_parts(data)
+        tokens_in = parts["tokens_in"]
+        tokens_out = parts["tokens_out"]
+        finish_reason = parts["finish_reason"]
+        reasoning_tokens = parts["reasoning_tokens"]
+        raw_text = parts["content"] or parts["reasoning"]
+        used_max_tokens = max_tokens
+
+        if not parts["content"] and parts["reasoning"]:
+            # 空正文 + 有推理：仅本次请求提额重试一次，不改全局配置。
+            retry_count = 1
+            retry_max_tokens = min(RETRY_MAX_TOKENS, (max_tokens or 4096) * 2)
+            retry_messages = messages + [{"role": "user", "content": RETRY_INSTRUCTION}]
+            data, retry_latency = _post_chat(
+                model, retry_messages, timeout, max_tokens_override=retry_max_tokens
             )
-        if not raw_text:
-            raw_text = message.get("reasoning_content") or json.dumps(data, ensure_ascii=False)[:4000]
-            raise AgentInvalidResponse("模型返回不合规：content 为空")
-        parsed = _parse_agent_output(str(raw_text))
+            latency_ms += retry_latency
+            parts = _message_parts(data)
+            tokens_in = (tokens_in or 0) + (parts["tokens_in"] or 0)
+            tokens_out = (tokens_out or 0) + (parts["tokens_out"] or 0)
+            finish_reason = parts["finish_reason"]
+            reasoning_tokens = parts["reasoning_tokens"]
+            used_max_tokens = retry_max_tokens
+            raw_text = (
+                parts["content"]
+                or parts["reasoning"]
+                or json.dumps(data, ensure_ascii=False)[:4000]
+            )
+            if not parts["content"]:
+                raise AgentInvalidResponse(
+                    "模型返回不合规：content 为空（已自动提额重试一次）"
+                    + _diag_suffix(parts, retry_max_tokens)
+                )
+        elif not parts["content"]:
+            raise AgentInvalidResponse(
+                "模型返回不合规：content 为空" + _diag_suffix(parts, max_tokens)
+            )
+
+        try:
+            parsed = _parse_agent_output(str(raw_text))
+        except AgentInvalidResponse as exc:
+            raise AgentInvalidResponse(f"{exc}{_diag_suffix(parts, used_max_tokens)}") from exc
 
         row.status = "success"
         row.raw_response = str(raw_text)
@@ -967,6 +1226,9 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
         row.latency_ms = latency_ms
         row.tokens_in = tokens_in
         row.tokens_out = tokens_out
+        row.finish_reason = finish_reason
+        row.reasoning_tokens = reasoning_tokens
+        row.retry_count = retry_count
         row.finished_at = datetime.now()
         row.error_type = None
         row.error = None
@@ -983,6 +1245,9 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
             latency_ms=latency_ms,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
+            finish_reason=finish_reason,
+            reasoning_tokens=reasoning_tokens,
+            retry_count=retry_count,
         )
         raise
 
@@ -1131,6 +1396,9 @@ def list_agent_history(db: Session, page: int = 1, page_size: int = 20) -> dict:
             "latency_ms": r.latency_ms,
             "tokens_in": r.tokens_in,
             "tokens_out": r.tokens_out,
+            "finish_reason": r.finish_reason,
+            "reasoning_tokens": r.reasoning_tokens,
+            "retry_count": r.retry_count or 0,
             "status": r.status,
             "error_type": r.error_type,
             "error": r.error,

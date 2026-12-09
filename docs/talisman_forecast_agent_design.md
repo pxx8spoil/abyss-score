@@ -1848,3 +1848,30 @@ S17-W08（风系）复盘
 | `backend/app/core/config.py` | 环境变量配置风格，新增 `QWEN_*` 可沿用 |
 | `frontend/src/views/admin/LossStats.vue` | 属性/Boss/次数的录入位置 |
 | `frontend/src/router/index.js` | 新增 `/admin/forecast` 路由 |
+
+---
+
+## Agent 推断：layer_metrics 计算口径
+
+Agent 提示词不再让模型反推血量/伤害。`backend/app/services/agent_forecast_service.py` 的
+`_build_layer_metrics()` 会先把 56–74 层（`constants.LAYERS`）的下列数据算好并写入请求 JSON
+的 `layer_metrics`：
+
+| 字段 | 来源 |
+| --- | --- |
+| `boss_hp` | 目标轮 `layer_config_service.get_effective_configs(db, round_id)`（本轮显式配置 → 同赛季前序轮 → 全局 `talisman_damage_chart`） |
+| `talisman_damage` | 同上，直接取该层配置里的 `boss_hp × damage_ratio` |
+| `d1_full_team` | 满员一次挑战伤害（100 人归一）。优先目标轮实测；缺失时用同属性历史周同层 `d1_mid` 的中位数；再缺失时用全部历史周同层中位数 |
+| `d1_source` | `measured`；或 `median_from_S17-W49`（仅一周贡献）；或 `median_from_N_weeks`；全部历史回退时带 `(all)` |
+| `attempts_estimate` | `boss_hp / d1_full_team`，保留 2 位小数；无法计算时为 `null` |
+| `attempts_plan` | 按 `attempts_estimate` 映射：≤1 → `1次`，≤1.5 → `1.5次`，否则 `2次` |
+| `remaining_hp` | 目标轮 `round_layer_info.remaining_hp`（单位：万），无实测时为 `null` |
+
+D1 反推复用现有 `backend/app/services/talisman_forecast/d1_reverse.py`：
+
+- 剩余血量 `R>0`：`D1 = max(0, (H - R - q*T) / a)`；
+- 剩余血量为 0：按 `a=1/1.5/2` 给区间并取中点；
+- 最终按 `100/N_history` 归一到 100 人。
+
+请求 JSON 同时带 `layer_metrics_summary`（层数、缺失配置层数、缺失 D1 层数、实测层数）。
+模型只负责基于这些数值选择每层打法与补符，不再自行做除法或反推。

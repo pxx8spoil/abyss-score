@@ -68,6 +68,9 @@ _NEW_COLUMNS = {
         ("started_at", "DATETIME NULL"),
         ("finished_at", "DATETIME NULL"),
         ("error_type", "VARCHAR(64) NULL"),
+        ("finish_reason", "VARCHAR(32) NULL"),
+        ("reasoning_tokens", "INT NULL"),
+        ("retry_count", "INT NOT NULL DEFAULT 0"),
     ],
 }
 

@@ -71,6 +71,7 @@
           :description="lastError"
         />
         <el-button size="small" type="primary" plain :loading="running" @click="run">重试</el-button>
+        <div v-if="errorMetaText" class="error-meta">{{ errorMetaText }}</div>
       </template>
 
       <template v-if="result">
@@ -120,6 +121,10 @@
           <el-descriptions-item label="属性">{{ result.attribute?.raw }} → {{ result.attribute?.canonical }}（{{ result.attribute?.level }}）</el-descriptions-item>
           <el-descriptions-item label="历史样本">{{ result.historical_samples?.length ?? 0 }} 个历史周</el-descriptions-item>
           <el-descriptions-item label="裁剪说明" :span="2">{{ result.clipping_note }}</el-descriptions-item>
+          <el-descriptions-item label="重试次数">{{ result.retry_count ?? 0 }}</el-descriptions-item>
+          <el-descriptions-item label="finish_reason">{{ result.finish_reason || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="推理 Token">{{ result.reasoning_tokens ?? '—' }}</el-descriptions-item>
+          <el-descriptions-item label="max_tokens">{{ result.max_tokens ?? '—' }}</el-descriptions-item>
         </el-descriptions>
 
         <div class="layers-head">
@@ -188,6 +193,9 @@
         <el-collapse class="block">
           <el-collapse-item title="模型原始输出">
             <pre class="raw">{{ result.raw_response }}</pre>
+          </el-collapse-item>
+          <el-collapse-item title="系统预计算 layer_metrics">
+            <pre class="raw">{{ pretty(result.layer_metrics) }}</pre>
           </el-collapse-item>
           <el-collapse-item title="发送给模型的历史样本（结构化）">
             <pre class="raw">{{ pretty(result.historical_samples) }}</pre>
@@ -324,6 +332,7 @@ const attribute = ref('')
 const roundInfo = ref(null)
 const result = ref(null)
 const lastError = ref('')
+const lastErrorMeta = ref({})
 const activeTaskId = ref(null)
 const taskStatus = ref('')
 const elapsed = ref(0)
@@ -334,6 +343,16 @@ let runStartedAt = 0
 let polling = false
 
 const running = computed(() => ['pending', 'running'].includes(taskStatus.value))
+const errorMetaText = computed(() => {
+  const m = lastErrorMeta.value || {}
+  const parts = []
+  if (m.finish_reason) parts.push(`finish_reason=${m.finish_reason}`)
+  if (m.completion_tokens !== null && m.completion_tokens !== undefined) parts.push(`completion_tokens=${m.completion_tokens}`)
+  if (m.reasoning_tokens !== null && m.reasoning_tokens !== undefined) parts.push(`reasoning_tokens=${m.reasoning_tokens}`)
+  if (m.retry_count !== null && m.retry_count !== undefined) parts.push(`retry_count=${m.retry_count}`)
+  if (m.max_tokens !== null && m.max_tokens !== undefined) parts.push(`max_tokens=${m.max_tokens}`)
+  return parts.join(' · ')
+})
 
 const promptActive = ref(null)
 const promptVersions = ref([])
@@ -500,6 +519,7 @@ async function pollTask() {
     if (task.status === 'success') {
       result.value = task
       lastError.value = ''
+      lastErrorMeta.value = {}
       stopTimers()
       clearTaskQuery()
       ElMessage.success(`任务 #${task.task_id} 推断完成`)
@@ -507,6 +527,13 @@ async function pollTask() {
     } else if (task.status === 'error' || task.status === 'interrupted') {
       result.value = null
       lastError.value = task.error_type ? `${task.error_type}: ${task.error || ''}` : (task.error || '推断失败，请重试')
+      lastErrorMeta.value = {
+        finish_reason: task.finish_reason,
+        completion_tokens: task.tokens_out,
+        reasoning_tokens: task.reasoning_tokens,
+        retry_count: task.retry_count,
+        max_tokens: task.max_tokens,
+      }
       stopTimers()
       clearTaskQuery()
       await loadHistory(1)
@@ -544,6 +571,7 @@ async function run() {
     return
   }
   lastError.value = ''
+  lastErrorMeta.value = {}
   result.value = null
   try {
     const task = await apiAgentRun({
@@ -669,6 +697,7 @@ onUnmounted(stopTimers)
 .model-id { margin-left: 8px; color: #a8abb2; font-size: 12px; }
 .block { margin: 12px 0; }
 .warn-text { color: #f56c6c; }
+.error-meta { margin-top: 6px; color: #909399; font-size: 12px; line-height: 1.6; }
 .tip { color: #909399; font-size: 12px; }
 .compare { margin: 8px 0; }
 .layers-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 18px 0 8px; }

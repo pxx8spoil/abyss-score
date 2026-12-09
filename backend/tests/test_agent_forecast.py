@@ -15,6 +15,7 @@ import time
 import pytest
 
 from app.core.database import SessionLocal
+from app.models.agent_forecast import AgentForecast
 from app.services import agent_forecast_service as svc
 
 ROUND_ID = 19
@@ -167,6 +168,89 @@ def test_invalid_layers(db, monkeypatch):
     with pytest.raises(svc.AgentInvalidResponse) as exc:
         svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
     assert "逐层补符合计" in str(exc.value)
+
+
+def test_empty_content_retry_success(db, monkeypatch):
+    calls = {"n": 0}
+
+    def fake_post(*_args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return (
+                {
+                    "choices": [
+                        {
+                            "message": {"content": "", "reasoning_content": "大量推理"},
+                            "finish_reason": "length",
+                        }
+                    ],
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 4096,
+                        "completion_tokens_details": {"reasoning_tokens": 4096},
+                    },
+                },
+                1000,
+            )
+        assert kwargs.get("max_tokens_override") == 8192
+        return (
+            {
+                "choices": [
+                    {"message": {"content": _valid_content(58)}, "finish_reason": "stop"}
+                ],
+                "usage": {
+                    "prompt_tokens": 120,
+                    "completion_tokens": 500,
+                    "completion_tokens_details": {"reasoning_tokens": 600},
+                },
+            },
+            2000,
+        )
+
+    monkeypatch.setattr(svc, "_post_chat", fake_post)
+    result = svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
+    assert result["status"] == "success"
+    assert result["retry_count"] == 1
+    assert result["tokens_in"] == 220
+    assert result["tokens_out"] == 4596
+    assert result["finish_reason"] == "stop"
+    assert calls["n"] == 2
+
+
+def test_empty_content_retry_failure(db, monkeypatch):
+    def fake_post(*_args, **_kwargs):
+        return (
+            {
+                "choices": [
+                    {
+                        "message": {"content": "", "reasoning_content": "推理过程"},
+                        "finish_reason": "length",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 50,
+                    "completion_tokens": 1024,
+                    "completion_tokens_details": {"reasoning_tokens": 1024},
+                },
+            },
+            500,
+        )
+
+    monkeypatch.setattr(svc, "_post_chat", fake_post)
+    with pytest.raises(svc.AgentInvalidResponse) as exc:
+        svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
+    text = str(exc.value)
+    assert "content 为空" in text
+    assert "finish_reason=length" in text
+    assert "reasoning_tokens=1024" in text
+    assert "max_tokens=" in text
+
+    db.rollback()
+    row = db.query(AgentForecast).order_by(AgentForecast.id.desc()).first()
+    assert row.status == "error"
+    assert row.retry_count == 1
+    assert row.finish_reason == "length"
+    assert row.reasoning_tokens == 1024
 
 
 def test_timeout(db, monkeypatch):
