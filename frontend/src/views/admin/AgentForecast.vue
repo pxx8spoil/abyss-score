@@ -230,9 +230,74 @@
               <div class="expand-title">原始响应</div>
               <pre class="raw">{{ row.raw_response || '—' }}</pre>
               <div class="expand-title">逐层方案</div>
-              <pre class="raw">{{ pretty(row.layers) }}</pre>
-              <div class="expand-title">规则引擎结论</div>
-              <pre class="raw">{{ pretty(row.rule_result) }}</pre>
+              <div v-if="historyHasModelLayers(row) || historyHasRuleLayers(row)" class="layers-tools expand-tools">
+                <span class="layer-legend">补符差异：<span class="more">红=模型多给</span>，<span class="less">绿=模型少给</span></span>
+                <el-radio-group v-model="historyOrders[row.id]" size="small">
+                  <el-radio-button label="asc">正序</el-radio-button>
+                  <el-radio-button label="desc">倒序</el-radio-button>
+                </el-radio-group>
+              </div>
+              <el-alert
+                v-if="!historyHasModelLayers(row)"
+                type="info"
+                :closable="false"
+                show-icon
+                class="block"
+                title="该次记录没有逐层方案"
+                description="parsed_layers 为空、不是数组或字段不完整，可在下方查看原始 JSON。"
+              />
+              <el-row v-if="historyHasModelLayers(row) || historyHasRuleLayers(row)" :gutter="12">
+                <el-col v-if="historyHasModelLayers(row)" :xs="24" :lg="historyHasRuleLayers(row) ? 12 : 24">
+                  <el-card shadow="never" class="panel agent">
+                    <template #header><strong>模型逐层方案（{{ historyModelRows(row).length }} 层）</strong></template>
+                    <el-table
+                      :data="historyModelRows(row)"
+                      border
+                      size="small"
+                      max-height="360"
+                      show-summary
+                      :summary-method="modelSummary"
+                    >
+                      <el-table-column label="层号" prop="layer" width="70" />
+                      <el-table-column label="打法" prop="attempts" width="80" />
+                      <el-table-column label="补符数" width="90" align="center">
+                        <template #default="{ row: layerRow }">
+                          <span :class="diffClassWithMap(layerRow, historyRuleMap(row))">{{ layerRow.talismans }}</span>
+                        </template>
+                      </el-table-column>
+                      <el-table-column label="剩余血量" prop="hp_remaining" width="110" align="right" />
+                      <el-table-column label="备注" prop="note" min-width="140" show-overflow-tooltip />
+                    </el-table>
+                  </el-card>
+                </el-col>
+                <el-col v-if="historyHasRuleLayers(row)" :xs="24" :lg="historyHasModelLayers(row) ? 12 : 24">
+                  <el-card shadow="never" class="panel rule">
+                    <template #header><strong>规则引擎逐层方案（{{ historyRuleRows(row).length }} 层）</strong></template>
+                    <el-table
+                      :data="historyRuleRows(row)"
+                      border
+                      size="small"
+                      max-height="360"
+                      show-summary
+                      :summary-method="ruleSummary"
+                    >
+                      <el-table-column label="层号" prop="layer" width="70" />
+                      <el-table-column label="打法" prop="attempts" width="80" />
+                      <el-table-column label="补符数" prop="talismans" width="90" align="center" />
+                      <el-table-column label="剩余血量" prop="hp_remaining" width="110" align="right" />
+                      <el-table-column label="备注" prop="note" min-width="140" show-overflow-tooltip />
+                    </el-table>
+                  </el-card>
+                </el-col>
+              </el-row>
+              <el-collapse class="block">
+                <el-collapse-item title="查看原始 JSON（parsed_layers）">
+                  <pre class="raw">{{ pretty(row.layers) }}</pre>
+                </el-collapse-item>
+                <el-collapse-item v-if="row.rule_result" title="规则引擎原始数据">
+                  <pre class="raw">{{ pretty(row.rule_result) }}</pre>
+                </el-collapse-item>
+              </el-collapse>
               <div class="expand-title">请求（已脱敏）</div>
               <pre class="raw">{{ pretty(row.request_payload) }}</pre>
             </div>
@@ -254,6 +319,9 @@
         </el-table-column>
         <el-table-column label="最高层" width="80" align="center" prop="top_layer" />
         <el-table-column label="总符" width="70" align="center" prop="total_talismans" />
+        <el-table-column label="逐层摘要" width="120" align="center">
+          <template #default="{ row }">{{ layerSummary(row) }}</template>
+        </el-table-column>
         <el-table-column label="耗时" width="90" align="center">
           <template #default="{ row }">{{ row.total_time_minutes ?? '—' }}</template>
         </el-table-column>
@@ -371,28 +439,95 @@ const ruleLayerMap = computed(() => {
   return map
 })
 
-function sortLayers(layers) {
-  const rows = [...(layers || [])]
-  rows.sort((a, b) => (layerOrder.value === 'asc' ? a.layer - b.layer : b.layer - a.layer))
+function normalizeLayers(value) {
+  if (!Array.isArray(value)) return []
+  return value.filter((item) => item && typeof item === 'object')
+}
+
+function isUsableLayers(value) {
+  const rows = normalizeLayers(value)
+  return rows.length > 0 && rows.every((row) => row.layer !== null && row.layer !== undefined && row.attempts && row.talismans !== null && row.talismans !== undefined)
+}
+
+function sortLayers(layers, order = layerOrder.value) {
+  const rows = normalizeLayers(layers)
+  rows.sort((a, b) => (order === 'asc' ? Number(a.layer) - Number(b.layer) : Number(b.layer) - Number(a.layer)))
   return rows
 }
 
-const modelLayers = computed(() => sortLayers(result.value?.result?.layers))
+function modelRowsFrom(layers, order) {
+  return sortLayers(layers, order).map((layer) => ({
+    ...layer,
+    attempts: layer.attempts ?? '—',
+    talismans: layer.talismans ?? 0,
+    hp_remaining: layer.hp_remaining ?? '—',
+    note: layer.note || '—',
+  }))
+}
 
-const ruleRows = computed(() => {
-  return sortLayers(result.value?.rule?.layers).map((layer) => ({
+function ruleRowsFrom(layers, order) {
+  return sortLayers(layers, order).map((layer) => ({
     ...layer,
     hp_remaining: layer.hp_remaining ?? '—',
     note: layer.note || `耗时 ${layer.time_minutes ?? '—'} 分 / 额外失败 ${layer.failure_cost ?? '—'}`,
   }))
-})
+}
 
-function talismanDiffClass(row) {
-  const rule = ruleLayerMap.value[row.layer]
+const modelLayers = computed(() => modelRowsFrom(result.value?.result?.layers, layerOrder.value))
+
+const ruleRows = computed(() => ruleRowsFrom(result.value?.rule?.layers, layerOrder.value))
+
+const historyOrders = reactive({})
+
+function ensureHistoryOrders(items) {
+  for (const item of items || []) {
+    if (!historyOrders[item.id]) historyOrders[item.id] = 'asc'
+  }
+}
+
+function historyOrder(row) {
+  return historyOrders[row.id] || 'asc'
+}
+
+function historyHasModelLayers(row) {
+  return isUsableLayers(row.layers)
+}
+
+function historyHasRuleLayers(row) {
+  return normalizeLayers(row.rule_result?.layers).length > 0
+}
+
+function historyModelRows(row) {
+  return modelRowsFrom(row.layers, historyOrder(row))
+}
+
+function historyRuleRows(row) {
+  return ruleRowsFrom(row.rule_result?.layers, historyOrder(row))
+}
+
+function historyRuleMap(row) {
+  const map = {}
+  for (const layer of normalizeLayers(row.rule_result?.layers)) map[layer.layer] = layer
+  return map
+}
+
+function layerSummary(row) {
+  const count = normalizeLayers(row.layers).length
+  const total = row.total_talismans
+  if (!count && (total === null || total === undefined)) return '—'
+  return `${count || '—'} 层 / ${total ?? '—'} 符`
+}
+
+function diffClassWithMap(row, map) {
+  const rule = map[row.layer]
   if (!rule || rule.talismans === null || rule.talismans === undefined) return ''
   if (row.talismans > rule.talismans) return 'more'
   if (row.talismans < rule.talismans) return 'less'
   return ''
+}
+
+function talismanDiffClass(row) {
+  return diffClassWithMap(row, ruleLayerMap.value)
 }
 
 function summaryRows(columns, data, totalLabel) {
@@ -458,6 +593,7 @@ async function loadHistory(page = history.page) {
     history.total = payload.total || 0
     history.page = payload.page || page
     history.page_size = payload.page_size || history.page_size
+    ensureHistoryOrders(history.items)
   } catch (e) {
     ElMessage.error(e.message)
   }
