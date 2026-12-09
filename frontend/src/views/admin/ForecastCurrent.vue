@@ -22,8 +22,8 @@
         class="block"
         :title="lockMessage"
       >
-        <div>本周推断已锁定，查询不受影响；等待下一轮切换后即可重新推断。</div>
-        <div v-if="lock">截止时间：{{ formatTime(lock.lock_at) }}<span v-if="lock.next_round_at"> · 下一轮：{{ formatTime(lock.next_round_at) }}</span></div>
+        <div>本周推断已锁定，查询不受影响；锁定至 {{ formatTime(lock?.unlock_at) }} 自动解锁。</div>
+        <div v-if="lock">锁定区间：{{ formatTime(lock.lock_at) }} ~ {{ formatTime(lock.unlock_at) }}</div>
       </el-alert>
 
       <el-alert

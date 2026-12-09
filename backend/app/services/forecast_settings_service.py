@@ -44,6 +44,9 @@ DEFAULTS: dict = {
     "lock_weekday": 4,  # 0=周一，4=周五
     "lock_hour": 21,
     "lock_minute": 0,
+    "lock_end_weekday": 6,  # 0=周一，6=周日
+    "lock_end_hour": 5,
+    "lock_end_minute": 0,
     "llm_enabled": False,
 }
 
@@ -64,6 +67,9 @@ _NUMERIC_RULES = {
     "lock_weekday": (int, 0, 6, "锁定星期（0=周一）"),
     "lock_hour": (int, 0, 23, "锁定小时"),
     "lock_minute": (int, 0, 59, "锁定分钟"),
+    "lock_end_weekday": (int, 0, 6, "解锁星期（0=周一）"),
+    "lock_end_hour": (int, 0, 23, "解锁小时"),
+    "lock_end_minute": (int, 0, 59, "解锁分钟"),
 }
 
 _BOOL_KEYS = (
@@ -161,6 +167,11 @@ def update_settings(db: Session, payload: dict, changed_by: str = "admin") -> di
             setattr(row, key, new_value)
 
     if changes:
+        start = (row.lock_weekday, row.lock_hour, row.lock_minute)
+        end = (row.lock_end_weekday, row.lock_end_hour, row.lock_end_minute)
+        if end <= start:
+            db.rollback()
+            raise ValueError("锁定期结束时间必须晚于开始时间（同一周内）")
         row.updated_by = (changed_by or "admin").strip()[:64]
         row.updated_at = datetime.now()
         db.add(ForecastSettingsLog(

@@ -36,11 +36,15 @@ class ForecastSettings(Base):
     top2_two_to_top1: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     top2_one_to_top1: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 
-    # 锁定期：每周 lock_weekday（0=周一）lock_hour:lock_minute 之后到下一轮切换前禁止新建推断
+    # 锁定期：每周 lock_weekday（0=周一）lock_hour:lock_minute 起，
+    # 至 lock_end_weekday:lock_end_hour:lock_end_minute 止（同一自然周内）
     lock_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     lock_weekday: Mapped[int] = mapped_column(Integer, nullable=False, default=4)
     lock_hour: Mapped[int] = mapped_column(Integer, nullable=False, default=21)
     lock_minute: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    lock_end_weekday: Mapped[int] = mapped_column(Integer, nullable=False, default=6)
+    lock_end_hour: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    lock_end_minute: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     # 大模型解释扩展点开关（默认关闭，当前只有规则实现）
     llm_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
 

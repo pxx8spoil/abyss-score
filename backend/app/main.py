@@ -25,6 +25,9 @@ _NEW_COLUMNS = {
         ("lock_weekday", "INT NOT NULL DEFAULT 4"),
         ("lock_hour", "INT NOT NULL DEFAULT 21"),
         ("lock_minute", "INT NOT NULL DEFAULT 0"),
+        ("lock_end_weekday", "INT NOT NULL DEFAULT 6"),
+        ("lock_end_hour", "INT NOT NULL DEFAULT 5"),
+        ("lock_end_minute", "INT NOT NULL DEFAULT 0"),
         ("llm_enabled", "TINYINT(1) NOT NULL DEFAULT 0"),
     ],
     "talisman_forecast": [

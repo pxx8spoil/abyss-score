@@ -590,14 +590,26 @@ def admin_login(payload: dict):
 
 
 # ===== 符数推断（规则配置 + 本周结果 + 逐层明细）=====
+def _current_forecast_lock_status(db: Session, cfg: dict | None = None) -> dict | None:
+    """当前轮次的锁定期状态，供设置页展示；没有轮次时返回 None。"""
+    from app.services.talisman_forecast import service as forecast_service
+    try:
+        rnd = forecast_service.resolve_current_round(db)
+    except ValueError:
+        return None
+    return forecast_service.forecast_lock_status(db, rnd, cfg)
+
+
 @admin_router.get("/forecast/settings")
 def get_forecast_settings(db: Session = Depends(get_db)):
-    """推断规则配置：当前值、默认值、最近变更日志。"""
+    """推断规则配置：当前值、默认值、最近变更日志、当前锁定状态。"""
     from app.services import forecast_settings_service
+    cfg = forecast_settings_service.get_settings(db)
     return {
-        "settings": forecast_settings_service.get_settings(db),
+        "settings": cfg,
         "defaults": forecast_settings_service.defaults(),
         "logs": forecast_settings_service.list_logs(db, limit=20),
+        "lock_status": _current_forecast_lock_status(db, cfg),
     }
 
 
@@ -615,6 +627,7 @@ def update_forecast_settings(payload: dict, db: Session = Depends(get_db)):
         "settings": settings_data,
         "defaults": forecast_settings_service.defaults(),
         "logs": forecast_settings_service.list_logs(db, limit=20),
+        "lock_status": _current_forecast_lock_status(db, settings_data),
     }
 
 

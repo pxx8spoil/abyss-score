@@ -570,23 +570,32 @@ def _round_info(db: Session, rnd: AbyssRound) -> dict:
     }
 
 
-def forecast_lock_status(db: Session, rnd: AbyssRound, cfg: dict | None = None) -> dict:
-    """锁定期判断：本周截止时间之后、下一轮切换之前禁止新建推断。
+def forecast_lock_status(
+    db: Session,
+    rnd: AbyssRound,
+    cfg: dict | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """锁定期判断：同一自然周内 [开始时间, 结束时间) 禁止新建推断。
 
-    截止时间由配置 lock_weekday/hour/minute 决定，按 round_date 所在自然周计算。
+    以 round_date 所在周的周一为锚点，加 lock_weekday/lock_end_weekday 天数偏移，
+    默认即「周五 21:00 ≤ 当前时间 < 周日 05:00」，到周日 5 点自动解锁。
     """
     cfg = cfg or forecast_settings_service.get_settings(db)
     if not cfg.get("lock_enabled", True):
-        return {"locked": False, "lock_at": None, "next_round_at": None, "message": None}
+        return {"locked": False, "lock_at": None, "unlock_at": None, "next_round_at": None, "message": None}
     round_date = _as_date(rnd.round_date)
-    weekday = int(cfg.get("lock_weekday", 4))
-    hour = int(cfg.get("lock_hour", 21))
-    minute = int(cfg.get("lock_minute", 0))
     monday = round_date - timedelta(days=round_date.weekday())
-    lock_at = datetime.combine(monday + timedelta(days=weekday), dt_time(hour, minute))
-    now = datetime.now()
-    if now < lock_at:
-        return {"locked": False, "lock_at": lock_at.isoformat(), "next_round_at": None, "message": None}
+    lock_at = datetime.combine(
+        monday + timedelta(days=int(cfg.get("lock_weekday", 4))),
+        dt_time(int(cfg.get("lock_hour", 21)), int(cfg.get("lock_minute", 0))),
+    )
+    unlock_at = datetime.combine(
+        monday + timedelta(days=int(cfg.get("lock_end_weekday", 6))),
+        dt_time(int(cfg.get("lock_end_hour", 5)), int(cfg.get("lock_end_minute", 0))),
+    )
+    now = now or datetime.now()
+
     next_round = (
         db.query(AbyssRound)
         .filter(
@@ -596,16 +605,18 @@ def forecast_lock_status(db: Session, rnd: AbyssRound, cfg: dict | None = None) 
         .order_by(AbyssRound.round_date.asc())
         .first()
     )
-    next_round_at = None
-    if next_round is not None:
-        next_round_at = datetime.combine(_as_date(next_round.round_date), dt_time(0, 0))
-        if now >= next_round_at:
-            return {"locked": False, "lock_at": lock_at.isoformat(), "next_round_at": next_round_at.isoformat(), "message": None}
+    next_round_at = (
+        datetime.combine(_as_date(next_round.round_date), dt_time(0, 0))
+        if next_round is not None
+        else None
+    )
+    locked = lock_at <= now < unlock_at
     return {
-        "locked": True,
+        "locked": locked,
         "lock_at": lock_at.isoformat(),
+        "unlock_at": unlock_at.isoformat(),
         "next_round_at": next_round_at.isoformat() if next_round_at else None,
-        "message": "本周已结束，等待真实数据比对",
+        "message": "本周已结束，等待真实数据比对" if locked else None,
     }
 
 

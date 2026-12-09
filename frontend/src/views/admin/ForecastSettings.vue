@@ -79,29 +79,41 @@
 
       <h3>锁定期</h3>
       <el-alert
-        :type="form.lock_enabled ? 'warning' : 'success'"
+        :type="lockStatusTitle === '锁定中' ? 'warning' : 'success'"
         :closable="false"
         show-icon
         class="lock-summary"
-        :title="form.lock_enabled ? '锁定期已开启' : '锁定期已关闭'"
+        :title="lockStatusTitle"
       >
-        <div>{{ lockHint }}</div>
+        <div>{{ lockWindowText }}</div>
+        <div>{{ lockStatusText }}</div>
       </el-alert>
       <el-form label-width="180px" class="form">
         <el-form-item label="启用锁定期">
           <el-switch v-model="form.lock_enabled" active-text="开启" inactive-text="关闭" />
           <span class="tip">保存后立即生效；关闭后任何时间都可以重新推断</span>
         </el-form-item>
-        <el-form-item label="锁定星期">
+        <el-form-item label="锁定开始 - 星期">
           <el-select v-model="form.lock_weekday" style="width: 160px" :disabled="!form.lock_enabled">
             <el-option v-for="(w, i) in weekdays" :key="i" :label="w" :value="i" />
           </el-select>
           <span class="tip">默认周五（0=周一）</span>
         </el-form-item>
-        <el-form-item label="锁定时间">
+        <el-form-item label="锁定开始 - 时间">
           <el-input-number v-model="form.lock_hour" :min="0" :max="23" :disabled="!form.lock_enabled" /> : 
           <el-input-number v-model="form.lock_minute" :min="0" :max="59" :disabled="!form.lock_enabled" />
-          <span class="tip">默认 21:00；之后到下一轮切换前禁止新建推断</span>
+          <span class="tip">默认 21:00</span>
+        </el-form-item>
+        <el-form-item label="锁定结束 - 星期">
+          <el-select v-model="form.lock_end_weekday" style="width: 160px" :disabled="!form.lock_enabled">
+            <el-option v-for="(w, i) in weekdays" :key="i" :label="w" :value="i" />
+          </el-select>
+          <span class="tip">默认周日（0=周一）</span>
+        </el-form-item>
+        <el-form-item label="锁定结束 - 时间">
+          <el-input-number v-model="form.lock_end_hour" :min="0" :max="23" :disabled="!form.lock_enabled" /> : 
+          <el-input-number v-model="form.lock_end_minute" :min="0" :max="59" :disabled="!form.lock_enabled" />
+          <span class="tip">默认 05:00；到点自动解锁，可以正常推断</span>
         </el-form-item>
       </el-form>
 
@@ -144,6 +156,7 @@ const saving = ref(false)
 const settings = ref({})
 const defaults = ref({})
 const logs = ref([])
+const lockStatus = ref(null)
 const form = reactive({})
 
 const fields = {
@@ -164,13 +177,34 @@ const groups = fields
 const maxLayerOptions = [74, 75]
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
 
-const lockHint = computed(() => {
-  const weekday = weekdays[Number(form.lock_weekday)] || '周五'
-  const hh = String(form.lock_hour ?? 21).padStart(2, '0')
-  const mm = String(form.lock_minute ?? 0).padStart(2, '0')
-  if (!form.lock_enabled) return '当前已关闭：任何时间都可以重新推断，不受周次截止时间限制。'
-  return `开启后每${weekday} ${hh}:${mm} 到下周切换前禁止新建推断；关闭则随时可推。`
+const lockWindowText = computed(() => {
+  const format = (day, hour, minute) =>
+    `${weekdays[Number(day)] || '—'} ${String(hour ?? 0).padStart(2, '0')}:${String(minute ?? 0).padStart(2, '0')}`
+  return `锁定区间：${format(form.lock_weekday, form.lock_hour, form.lock_minute)} 至 ${format(form.lock_end_weekday, form.lock_end_hour, form.lock_end_minute)}`
 })
+
+const lockStatusTitle = computed(() => {
+  if (!form.lock_enabled) return '可推断'
+  return lockStatus.value?.locked ? '锁定中' : '可推断'
+})
+
+const lockStatusText = computed(() => {
+  if (!form.lock_enabled) return '当前状态：可推断（锁定期已关闭）'
+  if (lockStatus.value?.locked) {
+    return `当前状态：锁定中（将于${formatUnlock(lockStatus.value.unlock_at)}自动解锁）`
+  }
+  return '当前状态：可推断'
+})
+
+function formatUnlock(v) {
+  if (!v) return '周日 05:00'
+  const d = new Date(v)
+  if (Number.isNaN(d.getTime())) return '周日 05:00'
+  const day = weekdays[(d.getDay() + 6) % 7]
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${day} ${hh}:${mm}`
+}
 
 const LABELS = {
   weekly_talisman_budget: '整周符预算',
@@ -191,6 +225,9 @@ const LABELS = {
   lock_weekday: '锁定星期',
   lock_hour: '锁定小时',
   lock_minute: '锁定分钟',
+  lock_end_weekday: '解锁星期',
+  lock_end_hour: '解锁小时',
+  lock_end_minute: '解锁分钟',
   llm_enabled: '启用大模型解释',
 }
 
@@ -198,6 +235,7 @@ function applySettings(payload) {
   settings.value = payload.settings || {}
   defaults.value = payload.defaults || {}
   logs.value = payload.logs || []
+  lockStatus.value = payload.lock_status || null
   Object.keys(defaults.value).forEach((key) => {
     form[key] = settings.value[key]
   })
@@ -222,6 +260,12 @@ function fillDefaults() {
 }
 
 async function save() {
+  const startKey = Number(form.lock_weekday) * 10000 + Number(form.lock_hour) * 100 + Number(form.lock_minute)
+  const endKey = Number(form.lock_end_weekday) * 10000 + Number(form.lock_end_hour) * 100 + Number(form.lock_end_minute)
+  if (endKey <= startKey) {
+    ElMessage.error('锁定期结束时间必须晚于开始时间（同一周内）')
+    return
+  }
   saving.value = true
   try {
     const payload = { ...form, updated_by: identity.label || 'admin' }

@@ -19,7 +19,7 @@
         class="lock-tip"
         :title="lockMessage"
       >
-        <div v-if="lock">截止时间：{{ formatTime(lock.lock_at) }}<span v-if="lock.next_round_at"> · 下一轮：{{ formatTime(lock.next_round_at) }}</span></div>
+        <div v-if="lock">锁定区间：{{ formatTime(lock.lock_at) }} ~ {{ formatTime(lock.unlock_at) }}，到点自动解锁</div>
       </el-alert>
 
       <el-alert
