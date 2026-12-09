@@ -5,7 +5,7 @@
 """
 import os
 
-from fastapi import APIRouter, Depends, File, UploadFile, HTTPException, Query
+from fastapi import APIRouter, Depends, File, UploadFile, HTTPException, Query, Request
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
@@ -13,11 +13,21 @@ from app.core.security import issue_admin_token, require_admin
 from app.models.abyss_round import AbyssRound
 from app.models.battle_report import BattleReport
 from app.models.season import Season
-from app.services import abyss_service, boss_roster_service, calc_service, high_cost_analysis, manage_service, query_service, talisman_loss_service
+from app.services import abyss_service, boss_roster_service, high_cost_analysis, manage_service, query_service, talisman_loss_service
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 # 需要管理端 token 的接口统一挂在这个 router 上
 admin_router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
+
+
+def _client_ip(request: Request | None) -> str:
+    """取来源 IP；反向代理场景优先 X-Forwarded-For 第一个地址。"""
+    if request is None:
+        return ""
+    forwarded = request.headers.get("x-forwarded-for")
+    if forwarded:
+        return forwarded.split(",")[0].strip()[:64]
+    return (request.client.host if request.client else "")[:64]
 
 
 # ===== 身份选择说明（前端用）=====
@@ -396,6 +406,40 @@ def import_members(payload: dict, db: Session = Depends(get_db)):
 
 
 # ===== 轮次推进 =====
+@admin_router.post("/rounds/{round_id}/settle")
+def settle_round_endpoint(
+    round_id: int,
+    request: Request,
+    operator: str | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    """手动结算并锁定某轮：生成成绩快照，之后普通编辑返回 400。"""
+    from app.services import round_snapshot_service
+    try:
+        return round_snapshot_service.settle_round(
+            db, round_id, reason="manual", operator=operator or "admin"
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@admin_router.get("/rounds/{round_id}/snapshot")
+def get_round_snapshot(round_id: int, db: Session = Depends(get_db)):
+    """查看某轮结算快照与锁定状态。"""
+    from app.services import round_snapshot_service
+    rnd = db.get(AbyssRound, round_id)
+    if rnd is None:
+        raise HTTPException(404, f"轮次 {round_id} 不存在")
+    return {
+        "round_id": rnd.id,
+        "season_id": rnd.season_id,
+        "week_key": rnd.week_key,
+        "is_locked": round_snapshot_service.is_locked(rnd),
+        "snapshot_at": str(rnd.snapshot_at) if rnd.snapshot_at else None,
+        "snapshot": rnd.snapshot_payload,
+    }
+
+
 @admin_router.post("/advance-round")
 def advance_round(payload: dict, db: Session = Depends(get_db)):
     """结束当前轮并进入下一轮（保留当前轮丢符历史，不做删除）。
@@ -434,17 +478,37 @@ def squad_roster_status(round_id: int, db: Session = Depends(get_db)):
 # ===== 战报上传 =====
 @admin_router.post("/battle-reports/upload")
 async def upload_battle_report(
+    request: Request,
     file: UploadFile = File(...),
     season_id: int | None = Query(None),
     week_key: str | None = Query(None),
+    confirm_historical_edit: bool = Query(False),
+    operator: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
-    """上传官方战报 xlsx。自动解析→双匹配→建轮次→计算。"""
+    """上传官方战报 xlsx。自动解析→双匹配→建轮次→计算。
+
+    已结算轮次默认拒绝覆盖；确认后可覆盖，并刷新快照 + 写审计。
+    """
     data = await file.read()
     try:
-        result = abyss_service.upload_battle_report(db, data, season_id=season_id, week_key=week_key)
+        result = abyss_service.upload_battle_report(
+            db, data, season_id=season_id, week_key=week_key,
+            confirm_historical_edit=confirm_historical_edit,
+        )
     except ValueError as e:
         raise HTTPException(400, str(e))
+    if confirm_historical_edit:
+        from app.services import round_snapshot_service
+        rnd = db.get(AbyssRound, result["round_id"])
+        if rnd is not None and round_snapshot_service.is_locked(rnd):
+            round_snapshot_service.refresh_locked_snapshot(
+                db, rnd, "upload_battle_report",
+                [{"field": "battle_report", "old": None,
+                  "new": {"total_rows": result.get("total_rows"),
+                          "computed_results": result.get("computed_results")}}],
+                operator or "admin", _client_ip(request),
+            )
     return result
 
 
@@ -458,9 +522,10 @@ def get_battle_reports(round_id: int, db: Session = Depends(get_db)):
 
 # ===== 队长填写丢符 =====
 @router.post("/talisman-loss")
-def submit_talisman_loss(payload: dict, db: Session = Depends(get_db)):
+def submit_talisman_loss(payload: dict, request: Request, db: Session = Depends(get_db)):
     """队长批量提交本队丢符层数。
-    payload: {round_id, squad_no(队长身份), items: [{uid, lost_layer}]}
+    payload: {round_id, squad_no(队长身份), items: [{uid, lost_layer}],
+              confirm_historical_edit?, operator?}
     """
     try:
         return talisman_loss_service.submit_losses(
@@ -469,6 +534,8 @@ def submit_talisman_loss(payload: dict, db: Session = Depends(get_db)):
             items=payload["items"],
             submitted_by=payload.get("submitted_by", f"captain-{payload.get('squad_no')}"),
             scope_squad_no=payload.get("squad_no"),
+            confirm_historical_edit=bool(payload.get("confirm_historical_edit")),
+            source_ip=_client_ip(request),
         )
     except ValueError as e:
         raise HTTPException(400, str(e))
@@ -487,19 +554,27 @@ def get_round_roster(round_id: int, squad_no: int | None = None, db: Session = D
 
 @admin_router.post("/talisman-loss/import-upload")
 async def import_loss_table_upload(
+    request: Request,
     round_id: int = Query(...),
     file: UploadFile = File(...),
+    confirm_historical_edit: bool = Query(False),
+    operator: str | None = Query(None),
     db: Session = Depends(get_db),
 ):
     """上传队长填写表 xlsx，自动解析+按昵称匹配+写入丢符层数。
 
     队长表格式：左半 B-G 列(队伍5-9)，右半 H-L 列(队伍0-4)。
     日期由表内标题提取，但写入以 round_id 指定的轮次为准。
+    已结算轮次需确认后才能导入。
     """
     from app.services import loss_table_service
     data = await file.read()
     try:
-        return loss_table_service.import_loss_table(db, data, round_id=round_id)
+        return loss_table_service.import_loss_table(
+            db, data, round_id=round_id,
+            confirm_historical_edit=confirm_historical_edit,
+            operator=operator, source_ip=_client_ip(request),
+        )
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -523,9 +598,26 @@ def get_bottom15_stats(season_id: int | None = None, min_count: int = 1, db: Ses
 
 
 @router.post("/results/recompute")
-def recompute(round_id: int, db: Session = Depends(get_db)):
-    """手动重新计算某轮（如改了丢符或符伤害表后）。"""
-    n = calc_service.compute_round(db, round_id)
+def recompute(
+    request: Request,
+    round_id: int,
+    confirm_historical_edit: bool = Query(False),
+    operator: str | None = Query(None),
+    db: Session = Depends(get_db),
+):
+    """手动重新计算某轮（如改了丢符或符伤害表后）。
+
+    已结算轮次默认拒绝；确认后重算并刷新快照 + 写审计。
+    """
+    from app.services import round_snapshot_service
+    try:
+        n = round_snapshot_service.recompute_and_refresh(
+            db, round_id,
+            confirm_historical_edit=confirm_historical_edit,
+            operator=operator or "admin", source_ip=_client_ip(request),
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     return {"round_id": round_id, "computed": n}
 
 
@@ -1022,9 +1114,10 @@ def get_loss_stats_layer_info(round_id: int, db: Session = Depends(get_db)):
 
 
 @admin_router.put("/loss-stats/round-info")
-def save_loss_stats_round_info(payload: dict, db: Session = Depends(get_db)):
+def save_loss_stats_round_info(payload: dict, request: Request, db: Session = Depends(get_db)):
     """保存轮次属性与各层 Boss/次数。
-    payload: { round_id, element, layers: [{layer, boss_name, times, remaining_hp}] }
+    payload: { round_id, element, layers: [{layer, boss_name, times, remaining_hp}],
+              confirm_historical_edit?, operator? }
     """
     from app.services import loss_stats_service
     try:
@@ -1033,6 +1126,9 @@ def save_loss_stats_round_info(payload: dict, db: Session = Depends(get_db)):
             round_id=int(payload["round_id"]),
             element=payload.get("element"),
             layers=payload.get("layers", []),
+            confirm_historical_edit=bool(payload.get("confirm_historical_edit")),
+            operator=payload.get("operator") or "admin",
+            source_ip=_client_ip(request),
         )
     except ValueError as e:
         raise HTTPException(400, str(e))
@@ -1040,21 +1136,34 @@ def save_loss_stats_round_info(payload: dict, db: Session = Depends(get_db)):
 
 # ===== 全局层配置（每层 Boss 血量 + 伤害比例）=====
 @admin_router.get("/layer-configs")
-def get_layer_configs(round_id: int | None = None, db: Session = Depends(get_db)):
+def get_layer_configs(
+    round_id: int | None = None,
+    season_id: int | None = None,
+    db: Session = Depends(get_db),
+):
     """读取层配置（血量、伤害比例、丢符伤害）。
 
-    round_id 指定时返回该轮实际生效的配置（含继承结果）。
+    round_id 指定时返回该轮实际生效的配置（含继承结果）；
+    season_id 用于校验轮次归属，防止跨赛季读取。
     """
     from app.services import loss_stats_service
-    return loss_stats_service.get_layer_configs(db, round_id=round_id)
+    try:
+        return loss_stats_service.get_layer_configs(
+            db, round_id=round_id, season_id=season_id
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @admin_router.put("/layer-configs")
-def save_layer_configs(payload: dict, db: Session = Depends(get_db)):
+def save_layer_configs(payload: dict, request: Request, db: Session = Depends(get_db)):
     """按所选轮次保存层配置快照。
-    payload: { layers: [{layer, boss_hp_wan, damage_ratio}], round_ids: [10, 11] }
-    只写入/影响 round_ids 中的轮次；未选中的历史轮次配置与成绩保持不变。
-    保存后如需重算，只对所选轮次调用 /results/recompute。
+
+    payload: { season_id, layers: [{layer, boss_hp_wan, damage_ratio}],
+               round_ids: [10, 11], confirm_historical_edit?, operator? }
+    - season_id 必填，round_ids 必须全部属于该赛季，禁止跨赛季写入；
+    - 已结算轮次需 confirm_historical_edit=true，并写审计日志；
+    - 每行更新校验影响行数，异常回滚。
     """
     from app.services import loss_stats_service
     try:
@@ -1062,6 +1171,10 @@ def save_layer_configs(payload: dict, db: Session = Depends(get_db)):
             db,
             payload.get("layers", []),
             round_ids=[int(r) for r in (payload.get("round_ids") or [])],
+            season_id=payload.get("season_id"),
+            confirm_historical_edit=bool(payload.get("confirm_historical_edit")),
+            operator=payload.get("operator") or "admin",
+            source_ip=_client_ip(request),
         )
     except ValueError as e:
         raise HTTPException(400, str(e))

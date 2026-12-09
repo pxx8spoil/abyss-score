@@ -19,7 +19,10 @@
         </el-form-item>
       </el-form>
       <div v-if="table">
-        <h3 style="margin:8px 0">{{ table.round_date }} ({{ table.week_key }})</h3>
+        <h3 style="margin:8px 0">
+          {{ table.round_date }} ({{ table.week_key }})
+          <el-tag v-if="table.is_locked" type="warning" effect="dark" style="margin-left:8px">已结算锁定</el-tag>
+        </h3>
         <el-alert v-if="table.pending_squads && table.pending_squads.length > 0" type="warning" :closable="false" show-icon style="margin-bottom: 12px">
           <template #title>
             <span>还有 {{ table.pending_squads.length }} 个小队没填写丢符层数：

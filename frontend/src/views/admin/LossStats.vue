@@ -7,11 +7,14 @@
           <el-select v-model="seasonId" @change="loadRounds" size="default" style="width:120px">
             <el-option v-for="s in seasons" :key="s.id" :label="s.season_code" :value="s.id" />
           </el-select>
-          <el-select v-model="roundId" @change="loadData" size="default" style="width:220px">
+          <el-select v-model="roundId" @change="onRoundChange" size="default" style="width:220px">
             <el-option v-for="r in rounds" :key="r.id" :label="`${r.round_date} (${r.week_key})`" :value="r.id" />
           </el-select>
-          <el-button @click="openLayerConfigDlg">层配置</el-button>
-          <el-button type="primary" :loading="saving" @click="saveRoundInfo" :disabled="!roundId">保存</el-button>
+          <el-tag v-if="currentRoundIsLocked" type="warning" effect="dark">已结算锁定</el-tag>
+          <el-tag v-if="historyEditMode" type="danger">历史编辑模式</el-tag>
+          <el-button v-if="currentRoundIsLocked && !historyEditMode" type="warning" plain @click="enterHistoryEdit">编辑历史数据</el-button>
+          <el-button @click="openLayerConfigDlg" :disabled="isHistoryReadonly">层配置</el-button>
+          <el-button type="primary" :loading="saving" @click="saveRoundInfo" :disabled="!roundId || isHistoryReadonly">保存</el-button>
           <el-button @click="exportCsv" :disabled="!roundId">导出CSV</el-button>
           <el-button @click="exportImage" :disabled="!roundId">导出图片</el-button>
         </div>
@@ -43,7 +46,7 @@
         <span>赛季：{{ currentSeasonCode }}</span>
         <span>轮次：{{ currentRoundLabel }}</span>
         <span style="display:inline-flex; align-items:center; gap:6px">
-          属性：<el-input v-model="element" placeholder="如 风系" style="width:140px" size="small" />
+          属性：<el-input v-model="element" placeholder="如 风系" style="width:140px" size="small" :disabled="isHistoryReadonly" />
         </span>
       </div>
       <el-table
@@ -59,13 +62,14 @@
         <el-table-column label="Boss" prop="boss_name" width="160">
           <template #default="{ row }">
             <el-input
-              v-if="!row.__isSummary"
+              v-if="!row.__isSummary && !isHistoryReadonly"
               :model-value="row.boss_name"
               size="small"
               placeholder="Boss名称"
               @update:model-value="(v) => { row.boss_name = v; onBossInput(row) }"
               @blur="onBossBlur(row)"
             />
+            <span v-else-if="!row.__isSummary">{{ row.boss_name || '—' }}</span>
             <div v-if="!row.__isSummary && (row.boss_name || '').trim()" class="boss-hint">
               <span v-if="row.__checking" class="muted">校验中…</span>
               <template v-else-if="row.__match">
@@ -82,7 +86,7 @@
         <el-table-column label="次数" prop="times" width="110" align="center">
           <template #default="{ row }">
             <el-select
-              v-if="!row.__isSummary"
+              v-if="!row.__isSummary && !isHistoryReadonly"
               :model-value="row.times"
               size="small"
               style="width:80px"
@@ -93,13 +97,14 @@
               <el-option :value="1.5" label="1.5" />
               <el-option :value="2" label="2" />
             </el-select>
+            <span v-else-if="!row.__isSummary">{{ row.times }}</span>
           </template>
         </el-table-column>
         <el-table-column label="丢符数" prop="lost_count" width="90" align="center" />
         <el-table-column label="剩余血量(万)" prop="remaining_hp" width="120" align="center">
           <template #default="{ row }">
             <el-input-number
-              v-if="!row.__isSummary"
+              v-if="!row.__isSummary && !isHistoryReadonly"
               v-model="row.remaining_hp"
               size="small"
               :min="0"
@@ -107,6 +112,7 @@
               placeholder="0"
               style="width: 100px"
             />
+            <span v-else-if="!row.__isSummary">{{ row.remaining_hp }}</span>
           </template>
         </el-table-column>
         <el-table-column label="人均血量" prop="avg_hp" width="100" align="center" />
@@ -116,8 +122,20 @@
     <!-- 层配置弹窗：每层 Boss 血量 + 丢符伤害比例，按所选轮次生效 -->
     <el-dialog v-model="cfgDlgVisible" title="层配置（Boss 血量 + 丢符伤害比例）" width="680px" append-to-body>
       <div style="margin-bottom:10px">
+        <div style="font-weight:600; margin-bottom:6px">
+          当前赛季：{{ currentSeasonCode }} · 当前轮次：{{ currentRoundLabel }}
+        </div>
+        <el-alert
+          v-if="isHistoryReadonly"
+          type="warning"
+          :closable="false"
+          show-icon
+          style="margin-bottom:8px"
+          title="该轮已结算，成绩已锁定。请先在页面点击「编辑历史数据」并确认后再修改。"
+        />
         <span style="color:#909399; font-size:13px; display:block; margin-bottom:8px">
           配置按轮次保存：默认只作用于当前轮；未勾选的历史轮次成绩保持不变。后续轮次自动沿用最近一轮的比例。
+          保存时必须携带当前赛季，前端不会把本轮配置写入其他赛季。
         </span>
         <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:10px">
           <span style="font-size:14px; color:#303133">生效轮次：</span>
@@ -165,8 +183,8 @@
       </el-table>
       <template #footer>
         <el-button @click="cfgDlgVisible = false">取消</el-button>
-        <el-button :loading="cfgSaving" @click="saveLayerConfigs">保存</el-button>
-        <el-button :loading="cfgSaving" type="primary" @click="saveAndRecompute">保存并重算</el-button>
+        <el-button :loading="cfgSaving" :disabled="isHistoryReadonly" @click="saveLayerConfigs">保存</el-button>
+        <el-button :loading="cfgSaving" type="primary" :disabled="isHistoryReadonly" @click="saveAndRecompute">保存并重算</el-button>
       </template>
     </el-dialog>
   </div>
@@ -202,15 +220,20 @@ const cfgSaving = ref(false)
 const cfgRows = ref([])  // [{layer, boss_hp_wan, damage_ratio}]
 const globalRatioPct = ref(1.4)  // 统一比例（%）
 const targetRoundIds = ref([])  // 本次配置生效的轮次，默认当前轮
+const historyEditMode = ref(false)  // 已锁定轮次的历史编辑模式
+const cfgSeasonId = ref(null)  // 打开弹窗时锁定的赛季，防止切换赛季后串数据
 
 const currentSeasonCode = computed(() => {
   const s = seasons.value.find(x => x.id === seasonId.value)
   return s ? s.season_code : '-'
 })
+const currentRound = computed(() => rounds.value.find(x => x.id === roundId.value) || null)
 const currentRoundLabel = computed(() => {
-  const r = rounds.value.find(x => x.id === roundId.value)
+  const r = currentRound.value
   return r ? `${r.round_date} (${r.week_key})` : '-'
 })
+const currentRoundIsLocked = computed(() => !!currentRound.value?.is_locked)
+const isHistoryReadonly = computed(() => currentRoundIsLocked.value && !historyEditMode.value)
 
 function bossName(layer) {
   const r = layerRows.value.find(x => x.layer === layer)
@@ -241,10 +264,19 @@ async function loadSeasons() {
 }
 async function loadRounds() {
   if (!seasonId.value) return
-  rounds.value = await apiRounds(seasonId.value)
+  // 切换赛季时清空上一赛季的缓存轮次/配置，避免在 S16 页面保存 S17 的值
+  historyEditMode.value = false
+  cfgDlgVisible.value = false
+  cfgRows.value = []
   targetRoundIds.value = []
+  cfgSeasonId.value = null
+  rounds.value = await apiRounds(seasonId.value)
   if (rounds.value.length) { roundId.value = rounds.value[0].id; loadData() }
   else { roundId.value = null; layerRows.value = []; squadRows.value = [] }
+}
+function onRoundChange() {
+  historyEditMode.value = false
+  loadData()
 }
 async function loadData() {
   if (!roundId.value) return
@@ -258,6 +290,29 @@ async function loadData() {
   const total = rows.reduce((s, r) => s + (r.lost_count || 0), 0)
   layerRows.value = [...rows, { layer: '合计', hp: '', boss_name: '', times: '', remaining_hp: '', avg_hp: '', lost_count: total, __isSummary: true }]
   element.value = info.element || ''
+}
+
+async function enterHistoryEdit() {
+  const r = currentRound.value
+  if (!r) return
+  try {
+    await ElMessageBox.prompt(
+      `你正在修改 ${currentSeasonCode.value} ${r.week_key}（${r.round_date}）的已锁定成绩，` +
+      '改完会影响该周的历史统计，确认继续？',
+      '编辑历史数据',
+      {
+        type: 'warning',
+        confirmButtonText: '确认继续',
+        cancelButtonText: '取消',
+        inputPlaceholder: '请输入「确认修改」',
+        inputValidator: (v) => (v === '确认修改' ? true : '请输入「确认修改」以继续'),
+      },
+    )
+    historyEditMode.value = true
+    ElMessage.success('已进入历史编辑模式，保存时会写入审计日志')
+  } catch {
+    historyEditMode.value = false
+  }
 }
 
 function recalcAvgHp(row) {
@@ -347,6 +402,8 @@ async function saveRoundInfo() {
       layers: layerRows.value
         .filter(r => !r.__isSummary)
         .map(r => ({ layer: r.layer, boss_name: r.boss_name, times: r.times, remaining_hp: r.remaining_hp })),
+      confirm_historical_edit: historyEditMode.value,
+      operator: currentSeasonCode.value ? `admin@${currentSeasonCode.value}` : 'admin',
     })
     ElMessage.success(`已保存，重新匹配 ${result.matched ?? 0} 条，未识别 ${result.unknown ?? 0} 条`)
   } catch (e) { ElMessage.error(e.message) }
@@ -367,7 +424,10 @@ function applyGlobalRatio() {
 async function openLayerConfigDlg() {
   try {
     const baseRoundId = roundId.value || rounds.value[0]?.id
-    const all = await apiLayerConfigs(baseRoundId)
+    if (!baseRoundId || !seasonId.value) return
+    // 记住打开弹窗时的赛季，保存时只允许写这个赛季的轮次
+    cfgSeasonId.value = seasonId.value
+    const all = await apiLayerConfigs(baseRoundId, seasonId.value)
     const wanted = new Set([0, ...layers])
     cfgRows.value = all
       .filter(r => wanted.has(r.layer))
@@ -399,7 +459,23 @@ async function persistLayerConfigs() {
     ElMessage.warning('请选择至少一个生效轮次')
     return false
   }
-  await apiSaveLayerConfigs(collectLayerPayload(), targetRoundIds.value)
+  if (!cfgSeasonId.value) {
+    ElMessage.warning('缺少当前赛季，请重新打开层配置')
+    return false
+  }
+  const seasonRoundIds = new Set(rounds.value.map(r => r.id))
+  const invalid = targetRoundIds.value.filter(id => !seasonRoundIds.has(id))
+  if (invalid.length) {
+    ElMessage.error('所选轮次不属于当前赛季，已阻止保存')
+    return false
+  }
+  await apiSaveLayerConfigs(
+    collectLayerPayload(),
+    targetRoundIds.value,
+    cfgSeasonId.value,
+    historyEditMode.value,
+    currentSeasonCode.value ? `admin@${currentSeasonCode.value}` : 'admin',
+  )
   ElMessage.success('层配置已保存到所选轮次')
   cfgDlgVisible.value = false
   await loadData()
@@ -423,7 +499,11 @@ async function saveAndRecompute() {
     let okCount = 0, skipCount = 0
     for (const rid of targetRoundIds.value) {
       try {
-        const res = await apiRecomputeRound(rid)
+        const res = await apiRecomputeRound(
+          rid,
+          historyEditMode.value,
+          currentSeasonCode.value ? `admin@${currentSeasonCode.value}` : 'admin',
+        )
         if (res && res.computed > 0) okCount++
         else skipCount++
       } catch {}

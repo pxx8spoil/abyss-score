@@ -24,6 +24,11 @@ LOCK_TIMEOUT_SECONDS = 30
 
 # 老库补列（MySQL）；新库由 create_all 直接建全
 _NEW_COLUMNS = {
+    "abyss_rounds": [
+        ("snapshot_payload", "JSON NULL"),
+        ("snapshot_at", "DATETIME NULL"),
+        ("is_locked", "TINYINT(1) NOT NULL DEFAULT 0"),
+    ],
     "forecast_settings": [
         ("target_deaths", "FLOAT NOT NULL DEFAULT 4"),
         ("reserve_last_attempt_time", "FLOAT NOT NULL DEFAULT 2.5"),

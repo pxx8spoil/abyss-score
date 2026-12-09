@@ -78,15 +78,24 @@ export const apiGetBattleReports = (roundId) => http.get('/admin/battle-reports'
 export const apiSubmitLoss = (payload) => http.post('/admin/talisman-loss', payload)
 export const apiGetLoss = (roundId, squadNo) => http.get('/admin/talisman-loss', { params: { round_id: roundId, squad_no: squadNo } })
 export const apiRoundRoster = (roundId, squadNo) => http.get('/admin/round-roster', { params: { round_id: roundId, squad_no: squadNo } })
-export const apiImportLossTable = (file, roundId) => {
+export const apiImportLossTable = (file, roundId, confirmHistoricalEdit = false, operator) => {
   const fd = new FormData()
   fd.append('file', file)
-  return http.post('/admin/talisman-loss/import-upload', fd, { params: { round_id: roundId }, headers: { 'Content-Type': 'multipart/form-data' } })
+  const params = { round_id: roundId, confirm_historical_edit: !!confirmHistoricalEdit }
+  if (operator) params.operator = operator
+  return http.post('/admin/talisman-loss/import-upload', fd, { params, headers: { 'Content-Type': 'multipart/form-data' } })
 }
 export const apiFullResults = (roundId) => http.get('/admin/results/full', { params: { round_id: roundId } })
 export const apiAdminAbyssTable = (roundId) => http.get('/admin/results/abyss-table', { params: { round_id: roundId } })
 export const apiBottom15 = (seasonId, minCount = 1) => http.get('/admin/results/bottom15', { params: { season_id: seasonId, min_count: minCount } })
-export const apiRecompute = (roundId) => http.post('/admin/results/recompute', null, { params: { round_id: roundId } })
+export const apiRecompute = (roundId, confirmHistoricalEdit = false, operator) =>
+  http.post('/admin/results/recompute', null, {
+    params: {
+      round_id: roundId,
+      confirm_historical_edit: !!confirmHistoricalEdit,
+      ...(operator ? { operator } : {}),
+    },
+  })
 
 // 下载类链接无法带 header，用 query token 兜底
 function withToken(url) {
@@ -115,9 +124,27 @@ export const apiLossStatsLayerInfo = (roundId) => http.get('/admin/loss-stats/la
 export const apiSaveLossStatsRoundInfo = (payload) => http.put('/admin/loss-stats/round-info', payload)
 
 // 层配置（每层 Boss 血量 + 伤害比例，按轮次生效）
-export const apiLayerConfigs = (roundId) => http.get('/admin/layer-configs', { params: { round_id: roundId } })
-export const apiSaveLayerConfigs = (layers, roundIds) => http.put('/admin/layer-configs', { layers, round_ids: roundIds })
-export const apiRecomputeRound = (roundId) => http.post('/admin/results/recompute', null, { params: { round_id: roundId } })
+export const apiLayerConfigs = (roundId, seasonId) =>
+  http.get('/admin/layer-configs', { params: { round_id: roundId, season_id: seasonId } })
+export const apiSaveLayerConfigs = (layers, roundIds, seasonId, confirmHistoricalEdit = false, operator) =>
+  http.put('/admin/layer-configs', {
+    layers,
+    round_ids: roundIds,
+    season_id: seasonId,
+    confirm_historical_edit: !!confirmHistoricalEdit,
+    ...(operator ? { operator } : {}),
+  })
+export const apiRecomputeRound = (roundId, confirmHistoricalEdit = false, operator) =>
+  http.post('/admin/results/recompute', null, {
+    params: {
+      round_id: roundId,
+      confirm_historical_edit: !!confirmHistoricalEdit,
+      ...(operator ? { operator } : {}),
+    },
+  })
+export const apiSettleRound = (roundId, operator) =>
+  http.post(`/admin/rounds/${roundId}/settle`, null, { params: operator ? { operator } : {} })
+export const apiRoundSnapshot = (roundId) => http.get(`/admin/rounds/${roundId}/snapshot`)
 
 // 符数推断
 export const apiEnsureCurrentForecastRound = (createdBy) =>

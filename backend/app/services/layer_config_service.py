@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -97,38 +98,195 @@ def freeze_effective_configs(db: Session, round_id: int) -> bool:
     return True
 
 
-def save_round_configs(db: Session, round_ids: list[int], layers: list[dict]) -> dict:
-    """把同一份层配置写入所选的每个轮次（显式快照）。
+def execute_guarded_update(
+    db: Session,
+    stmt,
+    expected_max_rows: int = 1,
+    label: str = "血量更新",
+) -> int:
+    """执行更新语句并校验影响行数，超过预期立即回滚。"""
+    result = db.execute(stmt.execution_options(synchronize_session=False))
+    if result.rowcount > expected_max_rows:
+        db.rollback()
+        raise ValueError(
+            f"{label}影响行数异常：最多允许 {expected_max_rows} 行，"
+            f"实际 {result.rowcount} 行，已回滚"
+        )
+    return result.rowcount
 
-    layers: [{layer, boss_hp_wan, damage_ratio}]
-    只写入选中的轮次，未选中的历史轮次配置与成绩保持不变。
+
+def guarded_layer_update(
+    db: Session,
+    season_id: int,
+    round_id: int,
+    layer: int,
+    values: dict,
+) -> int:
+    """按 (赛季, 轮次, 层) 更新一行血量配置，并校验影响行数。
+
+    - 更新语句额外通过子查询限定 round 必须属于目标赛季，避免跨赛季 UPDATE；
+    - 更新前要求目标 (round_id, layer) 恰好存在 1 行；
+    - 若 UPDATE 返回 rowcount > 1，立即回滚并报错。
     """
+    matched = (
+        db.query(RoundLayerConfig)
+        .filter(
+            RoundLayerConfig.round_id == round_id,
+            RoundLayerConfig.layer == layer,
+        )
+        .count()
+    )
+    if matched != 1:
+        db.rollback()
+        raise ValueError(
+            f"血量更新行数异常：目标轮次 {round_id} 第 {layer} 层期望 1 行，实际 {matched} 行，已回滚"
+        )
+
+    season_round_ids = select(AbyssRound.id).where(
+        AbyssRound.season_id == int(season_id)
+    )
+    stmt = (
+        update(RoundLayerConfig)
+        .where(
+            RoundLayerConfig.round_id == round_id,
+            RoundLayerConfig.layer == layer,
+            RoundLayerConfig.round_id.in_(season_round_ids),
+        )
+        .values(**values)
+    )
+    return execute_guarded_update(db, stmt, expected_max_rows=1)
+
+
+def save_round_configs(
+    db: Session,
+    season_id: int | None,
+    round_ids: list[int],
+    layers: list[dict],
+    confirm_historical_edit: bool = False,
+    operator: str | None = None,
+    source_ip: str | None = None,
+) -> dict:
+    """把同一份层配置写入目标赛季所选的每个轮次（显式快照）。
+
+    - season_id 必填：缺失直接 400，禁止不区分赛季的全表写入；
+    - round_ids 必须全部属于该赛季，混入其他赛季直接拒绝；
+    - 已结算锁定轮次必须传 confirm_historical_edit=true，并写审计日志；
+    - 每行更新都校验影响行数，异常立即回滚。
+    """
+    if season_id is None:
+        raise ValueError("缺少 season_id，禁止跨赛季写入 Boss 血量")
     if not round_ids:
         raise ValueError("请至少选择一个生效轮次")
-    rounds = db.query(AbyssRound).filter(AbyssRound.id.in_(round_ids)).all()
-    found = {r.id for r in rounds}
-    missing = [rid for rid in round_ids if rid not in found]
-    if missing:
-        raise ValueError(f"轮次不存在：{missing}")
 
-    saved = 0
-    for round_id in found:
-        for item in layers:
-            layer = int(item["layer"])
-            if layer not in CONFIG_LAYERS:
-                continue
-            hp = int(item.get("boss_hp_wan") or 0) * 10000
-            try:
-                ratio = float(item.get("damage_ratio", 0))
-            except (TypeError, ValueError):
-                ratio = 0
-            row = db.query(RoundLayerConfig).filter_by(round_id=round_id, layer=layer).first()
+    season_id = int(season_id)
+    unique_round_ids = sorted({int(r) for r in round_ids})
+    rounds = (
+        db.query(AbyssRound)
+        .filter(
+            AbyssRound.id.in_(unique_round_ids),
+            AbyssRound.season_id == season_id,
+        )
+        .all()
+    )
+    found = {r.id for r in rounds}
+    missing = [rid for rid in unique_round_ids if rid not in found]
+    if missing:
+        raise ValueError(f"轮次不属于赛季 {season_id} 或不存在：{missing}")
+
+    from app.services import round_snapshot_service
+    locked_rounds = [r for r in rounds if round_snapshot_service.is_locked(r)]
+    if locked_rounds and not confirm_historical_edit:
+        raise ValueError(round_snapshot_service.LOCKED_MESSAGE)
+
+    valid_layers: list[dict] = []
+    for item in layers:
+        layer = int(item["layer"])
+        if layer not in CONFIG_LAYERS:
+            continue
+        hp = int(item.get("boss_hp_wan") or 0) * 10000
+        try:
+            ratio = float(item.get("damage_ratio", 0))
+        except (TypeError, ValueError):
+            ratio = 0
+        valid_layers.append({
+            "layer": layer,
+            "boss_hp": hp,
+            "damage_ratio": ratio,
+            "talisman_damage": int(hp * ratio) if hp and ratio else 0,
+        })
+    if not valid_layers:
+        raise ValueError("没有可保存的层")
+
+    expected_ops = len(rounds) * len(valid_layers)
+    ops = 0
+    inserted = 0
+    updated = 0
+    changes_by_round: dict[int, list[dict]] = {}
+
+    for rnd in rounds:
+        for cfg in valid_layers:
+            layer = cfg["layer"]
+            row = db.query(RoundLayerConfig).filter_by(round_id=rnd.id, layer=layer).first()
+            old = None if row is None else {
+                "boss_hp": row.boss_hp,
+                "damage_ratio": row.damage_ratio,
+                "talisman_damage": row.talisman_damage,
+            }
             if row is None:
-                row = RoundLayerConfig(round_id=round_id, layer=layer)
-                db.add(row)
-            row.boss_hp = hp
-            row.damage_ratio = ratio
-            row.talisman_damage = int(hp * ratio) if hp and ratio else 0
-            saved += 1
+                db.add(RoundLayerConfig(
+                    round_id=rnd.id,
+                    layer=layer,
+                    boss_hp=cfg["boss_hp"],
+                    damage_ratio=cfg["damage_ratio"],
+                    talisman_damage=cfg["talisman_damage"],
+                ))
+                inserted += 1
+            else:
+                guarded_layer_update(
+                    db, season_id, rnd.id, layer,
+                    {
+                        "boss_hp": cfg["boss_hp"],
+                        "damage_ratio": cfg["damage_ratio"],
+                        "talisman_damage": cfg["talisman_damage"],
+                    },
+                )
+                updated += 1
+            ops += 1
+
+            if old != {
+                "boss_hp": cfg["boss_hp"],
+                "damage_ratio": cfg["damage_ratio"],
+                "talisman_damage": cfg["talisman_damage"],
+            }:
+                changes_by_round.setdefault(rnd.id, []).append({
+                    "field": f"layer{layer}.boss_hp/damage_ratio",
+                    "old": old,
+                    "new": {
+                        "boss_hp": cfg["boss_hp"],
+                        "damage_ratio": cfg["damage_ratio"],
+                        "talisman_damage": cfg["talisman_damage"],
+                    },
+                })
+
+    if ops != expected_ops:
+        db.rollback()
+        raise ValueError(f"血量保存行数异常：期望 {expected_ops} 行，实际 {ops} 行，已回滚")
+
+    if locked_rounds:
+        for rnd in locked_rounds:
+            round_snapshot_service.record_audit(
+                db, rnd, "layer_config",
+                changes_by_round.get(rnd.id, []),
+                operator, source_ip,
+            )
+
     db.commit()
-    return {"saved": saved, "round_ids": sorted(found)}
+    return {
+        "saved": ops,
+        "inserted": inserted,
+        "updated": updated,
+        "season_id": season_id,
+        "round_ids": sorted(found),
+        "locked_rounds": sorted(r.id for r in locked_rounds),
+        "need_recompute": bool(locked_rounds),
+    }

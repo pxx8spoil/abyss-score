@@ -10,9 +10,14 @@
           </el-select>
         </el-form-item>
         <el-form-item label="轮次">
-          <el-select v-model="roundId" @change="loadMembers" style="width: 240px">
+          <el-select v-model="roundId" @change="onRoundChange" style="width: 240px">
             <el-option v-for="r in rounds" :key="r.id" :label="`${r.round_date} (${r.week_key})`" :value="r.id" />
           </el-select>
+        </el-form-item>
+        <el-form-item v-if="currentRoundIsLocked">
+          <el-tag type="warning" effect="dark">已结算锁定</el-tag>
+          <el-tag v-if="historyEditMode" type="danger" style="margin-left:6px">历史编辑模式</el-tag>
+          <el-button v-if="!historyEditMode" type="warning" plain size="small" style="margin-left:8px" @click="enterHistoryEdit">编辑历史数据</el-button>
         </el-form-item>
         <el-form-item v-if="identity.isAdmin" label="小队">
           <el-select v-model="squadNo" @change="loadMembers" style="width: 140px">
@@ -20,10 +25,10 @@
           </el-select>
         </el-form-item>
         <el-form-item>
-          <el-button type="primary" :loading="submitLoading" @click="submit" :disabled="!roundId || !rows.length">批量提交</el-button>
-          <el-button v-if="identity.isAdmin" :loading="importLoading" @click="triggerImport" :disabled="!roundId">导入队长表 xlsx</el-button>
+          <el-button type="primary" :loading="submitLoading" @click="submit" :disabled="!roundId || !rows.length || isHistoryReadonly">批量提交</el-button>
+          <el-button v-if="identity.isAdmin" :loading="importLoading" @click="triggerImport" :disabled="!roundId || isHistoryReadonly">导入队长表 xlsx</el-button>
           <el-button v-if="identity.isAdmin" :disabled="!roundId" @click="exportCsv">导出CSV</el-button>
-          <el-button v-if="identity.isAdmin" type="warning" :loading="advanceLoading" @click="onAdvance" :disabled="!roundId">保存本轮并进入下一轮</el-button>
+          <el-button v-if="identity.isAdmin" type="warning" :loading="advanceLoading" @click="onAdvance" :disabled="!roundId || currentRoundIsLocked">保存本轮并进入下一轮</el-button>
           <input ref="importInput" type="file" accept=".xlsx" style="display:none" @change="onImportFile" />
         </el-form-item>
       </el-form>
@@ -35,12 +40,26 @@
           未匹配昵称(前10)：{{ importResult.unmatched.slice(0,10).map(x => x.nickname).join('、') }}
         </div>
       </el-alert>
+      <el-alert
+        v-if="isHistoryReadonly"
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 12px"
+        title="该轮已结算，成绩已锁定。请点击「编辑历史数据」并确认后再修改。"
+      />
       <el-table :data="rows" border>
         <el-table-column label="UID" prop="uid" width="140" />
         <el-table-column label="昵称" prop="current_nickname" />
         <el-table-column label="丢符层数" width="200">
           <template #default="{ row }">
-            <el-input-number v-model="row.lost_layer" :min="0" :max="75" :step="1" controls-position="right" style="width: 160px" />
+            <el-input-number
+              v-model="row.lost_layer"
+              :min="0" :max="75" :step="1"
+              controls-position="right"
+              style="width: 160px"
+              :disabled="isHistoryReadonly"
+            />
           </template>
         </el-table-column>
         <el-table-column label="符伤害(预览)" width="140">
@@ -53,7 +72,7 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useIdentityStore } from '../../stores/identity'
 import { apiSeasons, apiRounds, apiListMembers, apiRoundRoster, apiSubmitLoss, apiGetLoss, apiImportLossTable, apiAdvanceRound, apiExportTalismanLossCsvUrl } from '../../api'
@@ -71,6 +90,35 @@ const importLoading = ref(false)
 const advanceLoading = ref(false)
 const importResult = ref(null)
 const importInput = ref(null)
+const historyEditMode = ref(false)
+
+const currentRound = computed(() => rounds.value.find(r => r.id === roundId.value) || null)
+const currentRoundIsLocked = computed(() => !!currentRound.value?.is_locked)
+const isHistoryReadonly = computed(() => currentRoundIsLocked.value && !historyEditMode.value)
+const currentSeasonCode = computed(() => seasons.value.find(s => s.id === seasonId.value)?.season_code || '')
+
+async function enterHistoryEdit() {
+  const r = currentRound.value
+  if (!r) return
+  try {
+    await ElMessageBox.prompt(
+      `你正在修改 ${currentSeasonCode.value} ${r.week_key}（${r.round_date}）的已锁定成绩，` +
+      '改完会影响该周的历史统计，确认继续？',
+      '编辑历史数据',
+      {
+        type: 'warning',
+        confirmButtonText: '确认继续',
+        cancelButtonText: '取消',
+        inputPlaceholder: '请输入「确认修改」',
+        inputValidator: (v) => (v === '确认修改' ? true : '请输入「确认修改」以继续'),
+      },
+    )
+    historyEditMode.value = true
+    ElMessage.success('已进入历史编辑模式，提交时会写入审计日志')
+  } catch {
+    historyEditMode.value = false
+  }
+}
 
 function triggerImport() { importInput.value?.click() }
 function exportCsv() {
@@ -82,7 +130,10 @@ async function onImportFile(e) {
   if (!f) return
   importLoading.value = true
   try {
-    importResult.value = await apiImportLossTable(f, roundId.value)
+    importResult.value = await apiImportLossTable(
+      f, roundId.value, historyEditMode.value,
+      identity.isAdmin ? `admin@${currentSeasonCode.value}` : identity.label,
+    )
     ElMessage.success(`导入完成：匹配 ${importResult.value.matched}，未匹配 ${importResult.value.unmatched_count}`)
     await loadMembers()
   } catch (err) { ElMessage.error(err.message) }
@@ -97,8 +148,13 @@ async function loadSeasons() {
 }
 async function loadRounds() {
   if (!seasonId.value) return
+  historyEditMode.value = false
   rounds.value = await apiRounds(seasonId.value)
   if (rounds.value.length) { roundId.value = rounds.value[0].id; loadMembers() }
+}
+function onRoundChange() {
+  historyEditMode.value = false
+  loadMembers()
 }
 async function loadMembers() {
   rows.value = []
@@ -139,7 +195,13 @@ async function submit() {
   submitLoading.value = true
   try {
     const items = rows.value.map(r => ({ uid: r.uid, lost_layer: r.lost_layer }))
-    const r = await apiSubmitLoss({ round_id: roundId.value, squad_no: identity.isCaptain ? identity.squadNo : squadNo.value, items, submitted_by: identity.label })
+    const r = await apiSubmitLoss({
+      round_id: roundId.value,
+      squad_no: identity.isCaptain ? identity.squadNo : squadNo.value,
+      items,
+      submitted_by: identity.label,
+      confirm_historical_edit: historyEditMode.value,
+    })
     ElMessage.success(`已提交 ${r.upserted} 条，重新计算 ${r.computed_results} 条`)
   } catch (e) { ElMessage.error(e.message) } finally { submitLoading.value = false }
 }

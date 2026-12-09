@@ -66,13 +66,26 @@ def submit_losses(
     items: list[dict],
     submitted_by: str | None = None,
     scope_squad_no: int | None = None,
+    confirm_historical_edit: bool = False,
+    source_ip: str | None = None,
 ) -> dict:
     """批量提交本队丢符层数。
 
     items: [{uid, lost_layer}]
     scope_squad_no: 若提供，校验每个 uid 必须属于该轮该小队（防止越权）。
     提交后自动重新计算该轮成绩。
+    已结算轮次默认拒绝；历史编辑需 confirm_historical_edit=true 并写审计。
     """
+    from app.services import round_snapshot_service
+    rnd = round_snapshot_service.require_editable(db, round_id, confirm_historical_edit)
+    locked = round_snapshot_service.is_locked(rnd)
+    old_map: dict[int, int] = {}
+    if locked:
+        old_map = {
+            int(tl.uid): int(tl.lost_layer or 0)
+            for tl in db.query(TalismanLoss).filter(TalismanLoss.round_id == round_id).all()
+        }
+
     # 校验小队成员（旧轮次按战报快照名单，当前轮按花名册）
     squad_members: set[int] | None = None
     if scope_squad_no is not None:
@@ -114,6 +127,24 @@ def submit_losses(
 
     # 重新计算
     computed = calc_service.compute_round(db, round_id)
+
+    if locked:
+        new_map = {
+            int(tl.uid): int(tl.lost_layer or 0)
+            for tl in db.query(TalismanLoss).filter(TalismanLoss.round_id == round_id).all()
+        }
+        changes = []
+        for uid in sorted(set(old_map) | set(new_map)):
+            if old_map.get(uid) != new_map.get(uid):
+                changes.append({
+                    "field": f"uid{uid}.lost_layer",
+                    "old": old_map.get(uid),
+                    "new": new_map.get(uid),
+                })
+        round_snapshot_service.refresh_locked_snapshot(
+            db, rnd, "talisman_loss", changes, submitted_by, source_ip
+        )
+
     return {"round_id": round_id, "upserted": upserted, "skipped": skipped, "computed_results": computed}
 
 

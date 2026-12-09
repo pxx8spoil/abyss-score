@@ -141,18 +141,41 @@ def get_layer_info(db: Session, round_id: int) -> dict:
     }
 
 
-def save_round_info(db: Session, round_id: int, element: str | None, layers: list[dict]) -> dict:
-    """保存轮次属性与各层 Boss/次数/剩余血量。"""
-    rnd = db.get(AbyssRound, round_id)
-    if rnd is None:
-        raise ValueError(f"轮次 {round_id} 不存在")
+def save_round_info(
+    db: Session,
+    round_id: int,
+    element: str | None,
+    layers: list[dict],
+    confirm_historical_edit: bool = False,
+    operator: str | None = None,
+    source_ip: str | None = None,
+) -> dict:
+    """保存轮次属性与各层 Boss/次数/剩余血量。
+
+    已结算轮次默认拒绝；历史编辑必须显式确认，并写审计日志。
+    """
+    from app.services import round_snapshot_service
+    rnd = round_snapshot_service.require_editable(db, round_id, confirm_historical_edit)
+    locked = round_snapshot_service.is_locked(rnd)
+
+    changes: list[dict] = []
+    if (rnd.element or None) != (element or None):
+        changes.append({"field": "element", "old": rnd.element, "new": element})
     rnd.element = element
+
     for item in layers:
         layer = int(item["layer"])
         info = db.query(RoundLayerInfo).filter_by(round_id=round_id, layer=layer).first()
         if info is None:
             info = RoundLayerInfo(round_id=round_id, layer=layer)
             db.add(info)
+            old = {"boss_name": None, "times": 0, "remaining_hp": 0}
+        else:
+            old = {
+                "boss_name": info.boss_name,
+                "times": info.times,
+                "remaining_hp": info.remaining_hp,
+            }
         info.boss_name = item.get("boss_name") or None
         try:
             info.times = float(item.get("times", 0) or 0)
@@ -162,28 +185,53 @@ def save_round_info(db: Session, round_id: int, element: str | None, layers: lis
             info.remaining_hp = float(item.get("remaining_hp", 0) or 0)
         except (TypeError, ValueError):
             info.remaining_hp = 0
-    db.commit()
+        new = {
+            "boss_name": info.boss_name,
+            "times": info.times,
+            "remaining_hp": info.remaining_hp,
+        }
+        if old != new:
+            changes.append({"field": f"layer{layer}", "old": old, "new": new})
+
+    db.flush()
     from app.services.talisman_forecast.boss_matcher import apply_boss_matches
 
     match = apply_boss_matches(db, round_id)
+    if locked:
+        round_snapshot_service.refresh_locked_snapshot(
+            db, rnd, "round_info", changes, operator, source_ip
+        )
+    else:
+        db.commit()
     return {
         "round_id": round_id,
         "saved": len(layers),
         "matched": match["matched"],
         "unknown": match["rows"] - match["matched"],
+        "locked": locked,
     }
 
 
 # ===== 全局层配置（每层 Boss 血量 + 伤害比例） =====
 
-def get_layer_configs(db: Session, round_id: int | None = None) -> list[dict]:
+def get_layer_configs(
+    db: Session,
+    round_id: int | None = None,
+    season_id: int | None = None,
+) -> list[dict]:
     """返回层配置：血量（万）、伤害比例、丢符伤害。
 
     round_id 指定时返回该轮实际生效的配置（显式快照或继承结果）；
-    不传时返回全局默认值。
+    season_id 传入时校验轮次必须属于该赛季，防止跨赛季读取；
+    不传 round_id 时返回全局默认值。
     """
     from app.services import layer_config_service
     if round_id is not None:
+        rnd = db.get(AbyssRound, round_id)
+        if rnd is None:
+            raise ValueError(f"轮次 {round_id} 不存在")
+        if season_id is not None and rnd.season_id != int(season_id):
+            raise ValueError(f"轮次 {round_id} 不属于赛季 {season_id}，禁止跨赛季读取")
         cfg = layer_config_service.get_effective_configs(db, round_id)
     else:
         cfg = layer_config_service.get_global_configs(db)
@@ -200,11 +248,27 @@ def get_layer_configs(db: Session, round_id: int | None = None) -> list[dict]:
     return out
 
 
-def save_layer_configs(db: Session, layers: list[dict], round_ids: list[int]) -> dict:
+def save_layer_configs(
+    db: Session,
+    layers: list[dict],
+    round_ids: list[int],
+    season_id: int | None,
+    confirm_historical_edit: bool = False,
+    operator: str | None = None,
+    source_ip: str | None = None,
+) -> dict:
     """把层配置按所选轮次保存为显式快照。
 
-    layers: [{layer, boss_hp_wan, damage_ratio}]
-    round_ids: 生效轮次；未选中的轮次不会被修改，也不会被重算。
+    season_id 必填，且 round_ids 必须全部属于该赛季；
+    已结算轮次需 confirm_historical_edit=true。
     """
     from app.services import layer_config_service
-    return layer_config_service.save_round_configs(db, round_ids=round_ids, layers=layers)
+    return layer_config_service.save_round_configs(
+        db,
+        season_id=season_id,
+        round_ids=round_ids,
+        layers=layers,
+        confirm_historical_edit=confirm_historical_edit,
+        operator=operator,
+        source_ip=source_ip,
+    )

@@ -24,9 +24,11 @@ def upload_battle_report(
     file_bytes: bytes,
     season_id: int | None = None,
     week_key: str | None = None,
+    confirm_historical_edit: bool = False,
 ) -> dict:
     """上传官方战报。
 
+    已结算轮次默认拒绝覆盖；历史编辑需 confirm_historical_edit=true。
     返回 dict 给 router 组装响应。
     """
     parsed = parse_report_bytes(file_bytes)
@@ -66,6 +68,8 @@ def upload_battle_report(
         db.add(rnd)
         db.flush()
     else:
+        from app.services import round_snapshot_service
+        round_snapshot_service.require_editable(db, rnd.id, confirm_historical_edit)
         # 复用：更新日期/标题
         rnd.round_date = round_date
         rnd.title = parsed.title

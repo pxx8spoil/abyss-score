@@ -31,5 +31,12 @@ def list_rounds(season_id: int | None = None, db: Session = Depends(get_db)):
     if season_id is not None:
         q = q.filter(AbyssRound.season_id == season_id)
     rows = q.order_by(AbyssRound.round_date.desc()).all()
-    return [{"id": r.id, "season_id": r.season_id, "round_date": str(r.round_date),
-             "week_key": r.week_key, "title": r.title} for r in rows]
+    return [{
+        "id": r.id,
+        "season_id": r.season_id,
+        "round_date": str(r.round_date),
+        "week_key": r.week_key,
+        "title": r.title,
+        "is_locked": bool(r.is_locked or r.snapshot_at),
+        "snapshot_at": str(r.snapshot_at) if r.snapshot_at else None,
+    } for r in rows]

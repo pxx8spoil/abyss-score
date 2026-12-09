@@ -31,6 +31,8 @@ def advance_round(db: Session, season_id: int, current_round_id: int) -> dict:
     新一轮默认没有任何 talisman_loss 记录，天然是“空白待填”状态
     3. 返回新轮次信息（deleted_losses 恒为 0，仅为兼容旧前端字段）
     """
+    from app.services import round_snapshot_service
+
     current_rnd = db.get(AbyssRound, current_round_id)
     if current_rnd is None:
         raise ValueError(f"轮次 {current_round_id} 不存在")
@@ -39,6 +41,11 @@ def advance_round(db: Session, season_id: int, current_round_id: int) -> dict:
         raise ValueError(
             f"轮次 {current_rnd.week_key} 属于赛季 id={current_rnd.season_id}，"
             f"与当前赛季 id={season_id} 不匹配。请先确认轮次选择。"
+        )
+    if round_snapshot_service.is_locked(current_rnd):
+        raise ValueError(
+            f"轮次 {current_rnd.week_key} 已结算锁定，不能重复推进。"
+            f"请选择当前未结算轮次。"
         )
 
     # 当前轮丢符记录数（仅统计，不删除）
@@ -84,6 +91,15 @@ def advance_round(db: Session, season_id: int, current_round_id: int) -> dict:
         )
         db.add(new_rnd)
 
+    # 结算并锁定当前轮：固化成绩快照，之后普通编辑将被拒绝
+    snapshot_meta = round_snapshot_service.settle_round(
+        db,
+        current_round_id,
+        reason="advance_round",
+        operator="advance_round",
+        commit=False,
+    )
+
     db.commit()
     db.refresh(new_rnd)
 
@@ -91,6 +107,7 @@ def advance_round(db: Session, season_id: int, current_round_id: int) -> dict:
         "old_round_id": current_round_id,
         "preserved_losses": preserved,
         "deleted_losses": 0,
+        "snapshot": snapshot_meta,
         "new_round": {
             "id": new_rnd.id,
             "round_date": str(new_rnd.round_date),

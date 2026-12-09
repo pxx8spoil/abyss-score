@@ -9,15 +9,26 @@
           </el-select>
         </el-form-item>
         <el-form-item label="轮次">
-          <el-select v-model="roundId" @change="load" style="width: 240px">
+          <el-select v-model="roundId" @change="onRoundChange" style="width: 240px">
             <el-option v-for="r in rounds" :key="r.id" :label="`${r.round_date} (${r.week_key})`" :value="r.id" />
           </el-select>
         </el-form-item>
         <el-form-item>
-          <el-button @click="recompute" :loading="recomputing">重新计算</el-button>
+          <el-tag v-if="currentRoundIsLocked" type="warning" effect="dark">已结算锁定</el-tag>
+          <el-tag v-if="historyEditMode" type="danger" style="margin-left:6px">历史编辑模式</el-tag>
+          <el-button v-if="currentRoundIsLocked && !historyEditMode" type="warning" plain size="small" style="margin-left:8px" @click="enterHistoryEdit">编辑历史数据</el-button>
+          <el-button @click="recompute" :loading="recomputing" :disabled="isHistoryReadonly">重新计算</el-button>
           <el-button @click="exportUrl">导出深渊表</el-button>
         </el-form-item>
       </el-form>
+      <el-alert
+        v-if="isHistoryReadonly"
+        type="warning"
+        :closable="false"
+        show-icon
+        style="margin-bottom: 12px"
+        title="该轮已结算，成绩已锁定，当前为只读快照。如需修改请点击「编辑历史数据」。"
+      />
       <el-table :data="sortedRows" border height="600">
         <el-table-column label="去符名次" prop="net_rank" width="112" align="center">
           <template #header><sort-head label="去符名次" k="net_rank" /></template>
@@ -63,7 +74,7 @@
 
 <script setup>
 import { ref, computed, h, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { apiSeasons, apiRounds, apiFullResults, apiRecompute, apiExportAbyssTableUrl } from '../../api'
 
 const seasons = ref([])
@@ -72,6 +83,35 @@ const rounds = ref([])
 const roundId = ref(null)
 const rows = ref([])
 const recomputing = ref(false)
+const historyEditMode = ref(false)
+
+const currentRound = computed(() => rounds.value.find(r => r.id === roundId.value) || null)
+const currentRoundIsLocked = computed(() => !!currentRound.value?.is_locked)
+const isHistoryReadonly = computed(() => currentRoundIsLocked.value && !historyEditMode.value)
+const currentSeasonCode = computed(() => seasons.value.find(s => s.id === seasonId.value)?.season_code || '')
+
+async function enterHistoryEdit() {
+  const r = currentRound.value
+  if (!r) return
+  try {
+    await ElMessageBox.prompt(
+      `你正在修改 ${currentSeasonCode.value} ${r.week_key}（${r.round_date}）的已锁定成绩，` +
+      '改完会影响该周的历史统计，确认继续？',
+      '编辑历史数据',
+      {
+        type: 'warning',
+        confirmButtonText: '确认继续',
+        cancelButtonText: '取消',
+        inputPlaceholder: '请输入「确认修改」',
+        inputValidator: (v) => (v === '确认修改' ? true : '请输入「确认修改」以继续'),
+      },
+    )
+    historyEditMode.value = true
+    ElMessage.success('已进入历史编辑模式，重算时会写入审计日志')
+  } catch {
+    historyEditMode.value = false
+  }
+}
 
 // ===== 排序：表头右侧独立按钮，点击循环 升序→降序→取消 =====
 const sortKey = ref(null)
@@ -117,8 +157,13 @@ async function loadSeasons() {
 }
 async function loadRounds() {
   if (!seasonId.value) return
+  historyEditMode.value = false
   rounds.value = await apiRounds(seasonId.value)
   if (rounds.value.length) { roundId.value = rounds.value[0].id; load() }
+}
+function onRoundChange() {
+  historyEditMode.value = false
+  load()
 }
 async function load() {
   if (!roundId.value) return
@@ -126,8 +171,15 @@ async function load() {
 }
 async function recompute() {
   recomputing.value = true
-  try { await apiRecompute(roundId.value); await load(); ElMessage.success('已重新计算') }
-  catch (e) { ElMessage.error(e.message) } finally { recomputing.value = false }
+  try {
+    await apiRecompute(
+      roundId.value,
+      historyEditMode.value,
+      currentSeasonCode.value ? `admin@${currentSeasonCode.value}` : 'admin',
+    )
+    await load()
+    ElMessage.success('已重新计算')
+  } catch (e) { ElMessage.error(e.message) } finally { recomputing.value = false }
 }
 function exportUrl() {
   if (!roundId.value) return

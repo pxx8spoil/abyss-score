@@ -8,12 +8,19 @@ from app.services import calc_service
 from app.services.loss_table_parser import parse_loss_table_bytes
 
 
-def import_loss_table(db: Session, file_bytes: bytes, round_id: int) -> dict:
+def import_loss_table(
+    db: Session,
+    file_bytes: bytes,
+    round_id: int,
+    confirm_historical_edit: bool = False,
+    operator: str | None = None,
+    source_ip: str | None = None,
+) -> dict:
     """导入队长填写表。
 
     按昵称匹配 members.current_nickname（精确 + 包含两种）。
     匹配上的写入/更新 talisman_loss；未匹配的返回让管理处理。
-    最后重新计算该轮。
+    最后重新计算该轮；历史轮次需显式确认。
     """
     parsed = parse_loss_table_bytes(file_bytes)
     # 拉全部成员建昵称索引
@@ -47,7 +54,13 @@ def import_loss_table(db: Session, file_bytes: bytes, round_id: int) -> dict:
     from app.services import talisman_loss_service
     items = [{"uid": x["uid"], "lost_layer": x["lost_layer"]} for x in matched]
     upsert = talisman_loss_service.submit_losses(
-        db, round_id=round_id, items=items, submitted_by="loss_table_import", scope_squad_no=None
+        db,
+        round_id=round_id,
+        items=items,
+        submitted_by=operator or "loss_table_import",
+        scope_squad_no=None,
+        confirm_historical_edit=confirm_historical_edit,
+        source_ip=source_ip,
     )
 
     return {
