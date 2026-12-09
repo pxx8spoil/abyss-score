@@ -32,6 +32,13 @@ async def lifespan(_app: FastAPI):
         print(f"[startup][pid={os.getpid()}] auto migrate result={result}", flush=True)
     else:
         print("[startup] schema DDL disabled (ABYSS_AUTO_MIGRATE=false)", flush=True)
+    try:
+        from app.services import agent_forecast_service
+
+        count = agent_forecast_service.mark_interrupted_tasks()
+        print(f"[startup] agent tasks interrupted by restart={count}", flush=True)
+    except Exception as exc:
+        print(f"[startup] mark interrupted agent tasks failed: {exc}", flush=True)
     yield
 
 

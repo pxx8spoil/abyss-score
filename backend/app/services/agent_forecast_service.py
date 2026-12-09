@@ -10,14 +10,16 @@ from __future__ import annotations
 import json
 import os
 import socket
+import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import date
+from datetime import date, datetime
 
 from sqlalchemy.orm import Session
 
 from app.core.config import settings as app_settings
+from app.core.database import SessionLocal
 from app.models.abyss_round import AbyssRound
 from app.models.agent_forecast import AgentForecast, AgentModelConfig, AgentPromptTemplate
 from app.models.season import Season
@@ -39,9 +41,12 @@ from app.services.talisman_forecast.d1_reverse import reverse_all_samples
 from app.services.talisman_forecast.service import compute_forecast
 
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-DEFAULT_TIMEOUT_SECONDS = 180
+DEFAULT_TIMEOUT_SECONDS = 300
 MAX_HISTORY_ROUNDS = 6
 MAX_LAYERS_PER_ROUND = 12
+MAX_MODEL_WORKERS = max(1, int(os.getenv("ABYSS_AGENT_MAX_WORKERS", "4")))
+_AGENT_SEMAPHORE = threading.BoundedSemaphore(MAX_MODEL_WORKERS)
+ALLOWED_ATTEMPTS = ("1次", "1.5次", "2次")
 
 PROVIDERS = ("dashscope", "openai-compatible")
 
@@ -92,7 +97,7 @@ def _default_models() -> list[dict]:
             "api_key_env": "DASHSCOPE_API_KEY",
             "enabled": True,
             "is_default": True,
-            "params": {"temperature": 0.3, "top_p": 0.9, "max_tokens": 2400},
+            "params": {"temperature": 0.3, "top_p": 0.9, "max_tokens": 4096},
             "sort_order": 1,
             "note": "显示名 Qwen3.8-max；真实 model_id=qwen3.8-max（DashScope 实测可用）。",
         },
@@ -104,7 +109,7 @@ def _default_models() -> list[dict]:
             "api_key_env": "DASHSCOPE_API_KEY",
             "enabled": True,
             "is_default": False,
-            "params": {"temperature": 0.3, "top_p": 0.9, "max_tokens": 3200},
+            "params": {"temperature": 0.3, "top_p": 0.9, "max_tokens": 8192},
             "sort_order": 2,
             "note": "显示名 Qwen4-max；真实 model_id=qwen4-max（DashScope 实测可用，reasoning 模型需给足 max_tokens）。",
         },
@@ -127,11 +132,18 @@ def default_system_prompt() -> str:
 8. 丢符规则：玩家在某层丢符后，按剩余血量与挑战次数反推满员伤害；历史样本已按 100 人归一。
 
 【输入结构】
-你会收到一个 JSON，包含 target（本周轮次与属性）、rule_engine_reference（现有规则引擎结论）、historical_samples（按相关性挑选的历史周样本），可能包含 clipping_note 说明裁剪了什么。
+你会收到一个 JSON，包含 target（本周轮次与属性）、rule_engine_reference（现有规则引擎结论，含逐层方案 layers）、rule_layer_plan（规则引擎逐层方案参考）、historical_samples（按相关性挑选的历史周样本），可能包含 clipping_note 说明裁剪了什么。
 
 【输出要求】
 只输出一个严格 JSON 对象，不要 markdown、不要代码块、不要额外文字。字段必须齐全：
-{{"top_layer": <整数，{int(app_settings.ABYSS_LAYER_MIN)} - {FORECAST_MAX_LAYER}>, "total_talismans": <整数，0 - 100>, "total_time_minutes": <数字，0 - {MAX_TOTAL_MINUTES:g}>, "failures_used": <数字，0 - {DEFAULT_MAX_FAILURES:g}>, "reason": "<不超过 200 字的中文理由>"}}
+{{"top_layer": <整数，{int(app_settings.ABYSS_LAYER_MIN)} - {FORECAST_MAX_LAYER}>, "total_talismans": <整数，0 - 100>, "total_time_minutes": <数字，0 - {MAX_TOTAL_MINUTES:g}>, "failures_used": <数字，0 - {DEFAULT_MAX_FAILURES:g}>, "reason": "<不超过 200 字的中文理由>", "layers": [{{"layer": <整数>, "attempts": "1次|1.5次|2次", "talismans": <整数>, "hp_remaining": <数字>, "note": "<简短说明>"}}]}}
+
+逐层方案要求：
+- layers 必须从 {int(app_settings.ABYSS_LAYER_MIN)} 层覆盖到 top_layer，层号连续、不重复，共 top_layer - {int(app_settings.ABYSS_LAYER_MIN) - 1} 层。
+- attempts 只能是 "1次"、"1.5次"、"2次" 三个值之一。
+- sum(layers 的 talismans) 必须等于 total_talismans（允许 ±1，但应尽量精确）。
+- 层数、总符、耗时、失败次数必须自洽；耗时按规则模型的时间口径估算。
+- 可以参考 rule_layer_plan，但允许根据历史样本做调整。
 
 要求：
 - 必须在规则引擎结果基础上做小幅调整；没有充分依据时保持接近规则结果。
@@ -150,12 +162,23 @@ def default_data_note() -> str:
 
 # ===== 初始化 =====
 def ensure_defaults(db: Session) -> None:
-    """模型与提示词为空时写默认值；幂等，不覆盖已有配置。"""
-    existing = {m.model_id for m in db.query(AgentModelConfig).all()}
+    """模型与提示词为空时写默认值；幂等，不覆盖已有配置。
+
+    升级兼容：
+    - 两个内置模型的 max_tokens 至少提升到 4096（逐层方案需要更多输出）；
+    - 旧的内置提示词（updated_by=system）缺少 layers 要求时，自动生成新版本。
+    """
+    existing = {m.model_id: m for m in db.query(AgentModelConfig).all()}
     for item in _default_models():
-        if item["model_id"] in existing:
+        row = existing.get(item["model_id"])
+        if row is None:
+            db.add(AgentModelConfig(**item))
             continue
-        db.add(AgentModelConfig(**item))
+        params = dict(row.params or {})
+        wanted = int(item["params"].get("max_tokens") or 0)
+        if int(params.get("max_tokens") or 0) < wanted:
+            params["max_tokens"] = wanted
+            row.params = params
     if db.query(AgentPromptTemplate).count() == 0:
         db.add(
             AgentPromptTemplate(
@@ -166,6 +189,27 @@ def ensure_defaults(db: Session) -> None:
                 updated_by="system",
             )
         )
+    else:
+        active = (
+            db.query(AgentPromptTemplate)
+            .filter(AgentPromptTemplate.is_active == True)  # noqa: E712
+            .order_by(AgentPromptTemplate.version.desc())
+            .first()
+        )
+        if active is not None and active.updated_by == "system" and "layers" not in (active.system_prompt or ""):
+            max_version = db.query(AgentPromptTemplate).order_by(AgentPromptTemplate.version.desc()).first()
+            db.query(AgentPromptTemplate).filter(
+                AgentPromptTemplate.is_active == True  # noqa: E712
+            ).update({AgentPromptTemplate.is_active: False})
+            db.add(
+                AgentPromptTemplate(
+                    version=(max_version.version if max_version else 0) + 1,
+                    system_prompt=default_system_prompt(),
+                    data_note=default_data_note(),
+                    is_active=True,
+                    updated_by="system",
+                )
+            )
     db.commit()
 
 
@@ -442,10 +486,38 @@ def _round_target(db: Session, rnd: AbyssRound, attribute_raw: str, canonical: s
     }
 
 
+def _attempts_label(value) -> str:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return str(value)
+    if abs(number - 1.0) < 1e-9:
+        return "1次"
+    if abs(number - 1.5) < 1e-9:
+        return "1.5次"
+    if abs(number - 2.0) < 1e-9:
+        return "2次"
+    return f"{number:g}次"
+
+
 def _rule_snapshot(result: dict) -> dict:
     prediction = result.get("prediction") or {}
     top = prediction.get("top_layer") or {}
     budget = result.get("budget") or {}
+    layers = []
+    for row in result.get("plan") or []:
+        rec = row.get("recommended")
+        if not rec:
+            continue
+        layers.append(
+            {
+                "layer": int(row.get("layer")),
+                "attempts": _attempts_label(rec.get("attempts")),
+                "talismans": int(rec.get("talismans") or 0),
+                "time_minutes": rec.get("time_minutes"),
+                "failure_cost": rec.get("failure_cost"),
+            }
+        )
     return {
         "round_id": result.get("round_id"),
         "week_key": result.get("week_key"),
@@ -464,6 +536,7 @@ def _rule_snapshot(result: dict) -> dict:
         "warnings": result.get("warnings") or [],
         "rule_version": result.get("rule_version"),
         "budget": budget,
+        "layers": layers,
     }
 
 
@@ -571,12 +644,63 @@ def _parse_agent_output(text: str) -> dict:
     if not (0 <= failures <= DEFAULT_MAX_FAILURES):
         raise AgentInvalidResponse(f"模型返回不合规：failures_used 必须在 0-{DEFAULT_MAX_FAILURES:g}")
 
+    raw_layers = parsed.get("layers")
+    if not isinstance(raw_layers, list):
+        raise AgentInvalidResponse("模型返回不合规：缺少 layers 数组")
+    expected_layers = list(range(int(app_settings.ABYSS_LAYER_MIN), int(top_layer) + 1))
+    if len(raw_layers) != len(expected_layers):
+        raise AgentInvalidResponse(
+            f"模型返回不合规：layers 应为 {len(expected_layers)} 层（{expected_layers[0]}-{int(top_layer)}），实际 {len(raw_layers)} 层"
+        )
+    layers = []
+    seen = set()
+    for item in raw_layers:
+        if not isinstance(item, dict):
+            raise AgentInvalidResponse("模型返回不合规：layers 元素必须是对象")
+        layer = _number(item.get("layer"), "layers.layer")
+        if layer != int(layer) or int(layer) not in expected_layers:
+            raise AgentInvalidResponse(f"模型返回不合规：layers 层号 {item.get('layer')} 不在 {expected_layers[0]}-{int(top_layer)}")
+        layer = int(layer)
+        if layer in seen:
+            raise AgentInvalidResponse(f"模型返回不合规：layers 层号 {layer} 重复")
+        seen.add(layer)
+        attempts = str(item.get("attempts") or "").strip()
+        if attempts not in ALLOWED_ATTEMPTS:
+            raise AgentInvalidResponse(
+                f"模型返回不合规：第 {layer} 层 attempts={attempts!r}，只允许 1次 / 1.5次 / 2次"
+            )
+        talismans = _number(item.get("talismans"), f"第 {layer} 层 talismans")
+        if talismans != int(talismans) or not (0 <= talismans <= 100):
+            raise AgentInvalidResponse(f"模型返回不合规：第 {layer} 层 talismans 必须是 0-100 的整数")
+        hp_remaining = _number(item.get("hp_remaining"), f"第 {layer} 层 hp_remaining")
+        if hp_remaining < 0:
+            raise AgentInvalidResponse(f"模型返回不合规：第 {layer} 层 hp_remaining 不能为负")
+        layers.append(
+            {
+                "layer": layer,
+                "attempts": attempts,
+                "talismans": int(talismans),
+                "hp_remaining": round(hp_remaining, 2),
+                "note": str(item.get("note") or "").strip()[:200],
+            }
+        )
+    layers.sort(key=lambda x: x["layer"])
+    if seen != set(expected_layers):
+        raise AgentInvalidResponse("模型返回不合规：layers 未覆盖到 top_layer 的每一层")
+
+    layers_sum = sum(layer["talismans"] for layer in layers)
+    if abs(layers_sum - int(total_talismans)) > 1:
+        raise AgentInvalidResponse(
+            f"模型返回不合规：逐层补符合计 {layers_sum} 与 total_talismans {int(total_talismans)} 相差超过 1"
+        )
+
     return {
         "top_layer": int(top_layer),
         "total_talismans": int(total_talismans),
         "total_time_minutes": round(total_time, 2),
         "failures_used": round(failures, 2),
         "reason": reason[:1000],
+        "layers": layers,
     }
 
 
@@ -598,60 +722,18 @@ def _diff(agent_value, rule_value):
     return round(float(agent_value) - float(rule_value), 2)
 
 
-def _save_row(
-    db: Session,
-    *,
-    rnd: AbyssRound,
-    attribute_raw: str,
-    model: AgentModelConfig,
-    prompt_version: int | None,
-    request_payload: dict | None,
-    raw_response: str | None,
-    parsed: dict | None,
-    rule: dict,
-    latency_ms: int | None,
-    tokens_in: int | None,
-    tokens_out: int | None,
-    status: str,
-    error: str | None,
-    created_by: str | None,
-) -> AgentForecast:
-    row = AgentForecast(
-        round_id=rnd.id,
-        week_key=rnd.week_key,
-        attribute_raw=attribute_raw,
-        model_id=model.model_id,
-        model_config_id=model.id,
-        prompt_version=prompt_version,
-        request_payload=request_payload,
-        raw_response=raw_response,
-        parsed_top_layer=(parsed or {}).get("top_layer"),
-        parsed_total_talismans=(parsed or {}).get("total_talismans"),
-        parsed_total_time_minutes=(parsed or {}).get("total_time_minutes"),
-        parsed_failures_used=(parsed or {}).get("failures_used"),
-        parsed_reason=(parsed or {}).get("reason"),
-        rule_result=rule,
-        latency_ms=latency_ms,
-        tokens_in=tokens_in,
-        tokens_out=tokens_out,
-        status=status,
-        error=error,
-        created_by=created_by,
-    )
-    db.add(row)
-    db.commit()
-    db.refresh(row)
-    return row
+def _iso(value) -> str | None:
+    return value.isoformat() if value else None
 
 
-# ===== 主流程 =====
-def run_agent_forecast(
+def _prepare_context(
     db: Session,
     round_id: int,
     attribute_raw: str | None,
     model_id,
-    created_by: str | None = None,
+    prompt_version: int | None = None,
 ) -> dict:
+    """同步/异步共用的前置校验与上下文准备（不调用模型）。"""
     rnd = db.get(AbyssRound, int(round_id))
     if rnd is None:
         raise AgentError(f"轮次 {round_id} 不存在", 404)
@@ -663,34 +745,199 @@ def run_agent_forecast(
     if not _has_key(model):
         raise AgentKeyMissing(f"未配置环境变量 {model.api_key_env}，无法调用模型")
 
-    prompt = get_active_prompt(db)
+    if prompt_version is not None:
+        prompt = (
+            db.query(AgentPromptTemplate)
+            .filter(AgentPromptTemplate.version == int(prompt_version))
+            .first()
+        )
+        if prompt is None:
+            prompt = get_active_prompt(db)
+    else:
+        prompt = get_active_prompt(db)
+
     tier = attribute_config_service.get_config(db)
     attr_info = attributes.normalize_attribute(attribute, tier=tier)
-    canonical = attr_info.get("canonical")
-    level = attr_info.get("level")
-
-    rule_result = compute_forecast(db, rnd.id, attribute=attribute, persist=False)
-    rule = _rule_snapshot(rule_result)
-
-    weekly, clipping_note = _weekly_samples(db, rnd.id, canonical, level)
-    payload = {
-        "target": _round_target(db, rnd, attribute, canonical, level),
-        "rule_engine_reference": rule,
-        "historical_samples": weekly,
-        "clipping_note": clipping_note,
+    return {
+        "round": rnd,
+        "attribute": attribute,
+        "canonical": attr_info.get("canonical"),
+        "level": attr_info.get("level"),
+        "attr_info": attr_info,
+        "model": model,
+        "prompt": prompt,
     }
-    messages = _build_messages(prompt, payload)
-    request_payload = {
-        "model": model.model_id,
-        "params": model.params or {},
-        "messages": messages,
-    }
-    timeout = int((model.params or {}).get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
 
-    tokens_in = tokens_out = None
-    latency_ms = None
-    raw_text = None
+
+def _create_row(db: Session, ctx: dict, created_by: str | None) -> AgentForecast:
+    rnd = ctx["round"]
+    model = ctx["model"]
+    row = AgentForecast(
+        round_id=rnd.id,
+        week_key=rnd.week_key,
+        attribute_raw=ctx["attribute"],
+        model_id=model.model_id,
+        model_config_id=model.id,
+        prompt_version=ctx["prompt"].version,
+        status="pending",
+        created_by=created_by,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def _mark_row_error(
+    db: Session,
+    row: AgentForecast,
+    message: str,
+    *,
+    error_type: str | None = None,
+    raw_response: str | None = None,
+    latency_ms: int | None = None,
+    tokens_in: int | None = None,
+    tokens_out: int | None = None,
+) -> None:
     try:
+        db.rollback()
+    except Exception:
+        pass
+    row = db.get(AgentForecast, row.id) or row
+    row.status = "error"
+    row.error_type = error_type
+    row.error = message
+    if raw_response is not None:
+        row.raw_response = raw_response
+    if latency_ms is not None:
+        row.latency_ms = latency_ms
+    if tokens_in is not None:
+        row.tokens_in = tokens_in
+    if tokens_out is not None:
+        row.tokens_out = tokens_out
+    row.finished_at = datetime.now()
+    db.commit()
+
+
+def _layer_check(row: AgentForecast) -> dict | None:
+    if row.status != "success":
+        return None
+    layers = row.parsed_layers or []
+    total = sum(int(item.get("talismans") or 0) for item in layers)
+    expected = (
+        int(row.parsed_top_layer) - int(app_settings.ABYSS_LAYER_MIN) + 1
+        if row.parsed_top_layer is not None
+        else 0
+    )
+    diff = total - int(row.parsed_total_talismans or 0)
+    return {
+        "layers_count": len(layers),
+        "expected_layers": expected,
+        "talismans_sum": total,
+        "total_talismans": row.parsed_total_talismans,
+        "talismans_diff": diff,
+        "ok": abs(diff) <= 1 and len(layers) == expected,
+    }
+
+
+def _task_payload(db: Session, row: AgentForecast | None) -> dict | None:
+    if row is None:
+        return None
+    model = db.get(AgentModelConfig, row.model_config_id) if row.model_config_id else None
+    if model is None:
+        model = db.query(AgentModelConfig).filter(AgentModelConfig.model_id == row.model_id).first()
+    context = (row.request_payload or {}).get("context") or {}
+    target = context.get("target") or {}
+    rule = row.rule_result or {}
+    result = None
+    if row.status == "success":
+        result = {
+            "top_layer": row.parsed_top_layer,
+            "total_talismans": row.parsed_total_talismans,
+            "total_time_minutes": row.parsed_total_time_minutes,
+            "failures_used": row.parsed_failures_used,
+            "reason": row.parsed_reason,
+            "layers": row.parsed_layers or [],
+        }
+    diff = None
+    if result:
+        diff = {
+            "top_layer": _diff(result["top_layer"], rule.get("top_layer")),
+            "total_talismans": _diff(result["total_talismans"], rule.get("total_talismans")),
+            "total_time_minutes": _diff(result["total_time_minutes"], rule.get("total_time_minutes")),
+            "failures_used": _diff(result["failures_used"], rule.get("failures_used")),
+        }
+    return {
+        "task_id": row.id,
+        "status": row.status,
+        "created_at": _iso(row.created_at),
+        "started_at": _iso(row.started_at),
+        "finished_at": _iso(row.finished_at),
+        "round_id": row.round_id,
+        "week_key": row.week_key,
+        "attribute_raw": row.attribute_raw,
+        "model": {
+            "config_id": row.model_config_id,
+            "display_name": model.display_name if model else row.model_id,
+            "model_id": row.model_id,
+            "provider": model.provider if model else None,
+        },
+        "prompt_version": row.prompt_version,
+        "attribute": {
+            "raw": row.attribute_raw,
+            "canonical": target.get("attribute"),
+            "level": target.get("attribute_level"),
+        },
+        "result": result,
+        "rule": rule,
+        "diff": diff,
+        "layers_check": _layer_check(row),
+        "latency_ms": row.latency_ms,
+        "tokens_in": row.tokens_in,
+        "tokens_out": row.tokens_out,
+        "error_type": row.error_type,
+        "error": row.error,
+        "raw_response": row.raw_response,
+        "clipping_note": context.get("clipping_note"),
+        "historical_samples": context.get("historical_samples") or [],
+    }
+
+
+def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
+    """执行一次推断并更新已有任务行；失败时落库后重新抛出。"""
+    rnd = ctx["round"]
+    model = ctx["model"]
+    prompt = ctx["prompt"]
+    raw_text = None
+    latency_ms = None
+    tokens_in = None
+    tokens_out = None
+    try:
+        row.status = "running"
+        row.started_at = datetime.now()
+        db.commit()
+
+        rule_result = compute_forecast(db, rnd.id, attribute=ctx["attribute"], persist=False)
+        rule = _rule_snapshot(rule_result)
+        weekly, clipping_note = _weekly_samples(db, rnd.id, ctx["canonical"], ctx["level"])
+        payload = {
+            "target": _round_target(db, rnd, ctx["attribute"], ctx["canonical"], ctx["level"]),
+            "rule_engine_reference": rule,
+            "rule_layer_plan": rule.get("layers") or [],
+            "historical_samples": weekly,
+            "clipping_note": clipping_note,
+        }
+        messages = _build_messages(prompt, payload)
+        row.rule_result = rule
+        row.request_payload = {
+            "model": model.model_id,
+            "params": model.params or {},
+            "messages": messages,
+            "context": payload,
+        }
+        db.commit()
+
+        timeout = int((model.params or {}).get("timeout_seconds") or DEFAULT_TIMEOUT_SECONDS)
         data, latency_ms = _post_chat(model, messages, timeout)
         usage = data.get("usage") or {}
         tokens_in = usage.get("prompt_tokens")
@@ -705,78 +952,150 @@ def run_agent_forecast(
                 part.get("text", "") if isinstance(part, dict) else str(part) for part in raw_text
             )
         if not raw_text:
+            raw_text = message.get("reasoning_content") or json.dumps(data, ensure_ascii=False)[:4000]
             raise AgentInvalidResponse("模型返回不合规：content 为空")
         parsed = _parse_agent_output(str(raw_text))
-    except AgentError as exc:
-        _save_row(
+
+        row.status = "success"
+        row.raw_response = str(raw_text)
+        row.parsed_top_layer = parsed["top_layer"]
+        row.parsed_total_talismans = parsed["total_talismans"]
+        row.parsed_total_time_minutes = parsed["total_time_minutes"]
+        row.parsed_failures_used = parsed["failures_used"]
+        row.parsed_reason = parsed["reason"]
+        row.parsed_layers = parsed["layers"]
+        row.latency_ms = latency_ms
+        row.tokens_in = tokens_in
+        row.tokens_out = tokens_out
+        row.finished_at = datetime.now()
+        row.error_type = None
+        row.error = None
+        db.commit()
+        return _task_payload(db, row)
+    except Exception as exc:
+        message = str(exc) if isinstance(exc, AgentError) else f"{type(exc).__name__}: {exc}"
+        _mark_row_error(
             db,
-            rnd=rnd,
-            attribute_raw=attribute,
-            model=model,
-            prompt_version=prompt.version,
-            request_payload=request_payload,
+            row,
+            message,
+            error_type=type(exc).__name__,
             raw_response=raw_text,
-            parsed=None,
-            rule=rule,
             latency_ms=latency_ms,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
-            status="error",
-            error=str(exc),
-            created_by=created_by,
         )
         raise
 
-    row = _save_row(
-        db,
-        rnd=rnd,
-        attribute_raw=attribute,
-        model=model,
-        prompt_version=prompt.version,
-        request_payload=request_payload,
-        raw_response=raw_text,
-        parsed=parsed,
-        rule=rule,
-        latency_ms=latency_ms,
-        tokens_in=tokens_in,
-        tokens_out=tokens_out,
-        status="success",
-        error=None,
-        created_by=created_by,
-    )
 
+def _run_task_thread(row_id: int) -> None:
+    """后台线程入口：独立 Session，受并发信号量限制。"""
+    db = SessionLocal()
+    try:
+        row = db.get(AgentForecast, row_id)
+        if row is None or row.status != "pending":
+            return
+        with _AGENT_SEMAPHORE:
+            db.refresh(row)
+            if row.status != "pending":
+                return
+            ctx = _prepare_context(
+                db,
+                row.round_id,
+                row.attribute_raw,
+                row.model_config_id or row.model_id,
+                prompt_version=row.prompt_version,
+            )
+            _execute_row(db, row, ctx)
+    except Exception as exc:
+        try:
+            row = db.get(AgentForecast, row_id)
+            if row is not None and row.status in ("pending", "running"):
+                message = str(exc) if isinstance(exc, AgentError) else f"{type(exc).__name__}: {exc}"
+                _mark_row_error(db, row, message, error_type=type(exc).__name__)
+        except Exception:
+            pass
+    finally:
+        db.close()
+
+
+# ===== 主流程 =====
+def submit_agent_task(
+    db: Session,
+    round_id: int,
+    attribute_raw: str | None,
+    model_id,
+    created_by: str | None = None,
+) -> dict:
+    """异步提交：快速校验后立即返回 task_id，模型调用在后台线程执行。"""
+    ctx = _prepare_context(db, round_id, attribute_raw, model_id)
+    row = _create_row(db, ctx, created_by)
+    thread = threading.Thread(
+        target=_run_task_thread,
+        args=(row.id,),
+        name=f"agent-forecast-{row.id}",
+        daemon=True,
+    )
+    thread.start()
     return {
-        "agent_forecast_id": row.id,
-        "status": "success",
-        "created_at": row.created_at.isoformat() if row.created_at else None,
-        "model": {
-            "config_id": model.id,
-            "display_name": model.display_name,
-            "model_id": model.model_id,
-            "provider": model.provider,
-        },
-        "prompt_version": prompt.version,
-        "attribute": {
-            "raw": attribute,
-            "canonical": canonical,
-            "level": level,
-            "score": attr_info.get("score"),
-        },
-        "result": parsed,
-        "rule": rule,
-        "diff": {
-            "top_layer": _diff(parsed["top_layer"], rule.get("top_layer")),
-            "total_talismans": _diff(parsed["total_talismans"], rule.get("total_talismans")),
-            "total_time_minutes": _diff(parsed["total_time_minutes"], rule.get("total_time_minutes")),
-            "failures_used": _diff(parsed["failures_used"], rule.get("failures_used")),
-        },
-        "latency_ms": latency_ms,
-        "tokens_in": tokens_in,
-        "tokens_out": tokens_out,
-        "raw_response": raw_text,
-        "clipping_note": clipping_note,
-        "historical_samples": weekly,
+        "task_id": row.id,
+        "status": "pending",
+        "created_at": _iso(row.created_at),
+        "round_id": row.round_id,
+        "week_key": row.week_key,
+        "attribute_raw": row.attribute_raw,
+        "model_id": row.model_id,
     }
+
+
+def get_agent_task(db: Session, task_id: int) -> dict:
+    row = db.get(AgentForecast, int(task_id))
+    if row is None:
+        raise AgentError(f"任务 {task_id} 不存在", 404)
+    return _task_payload(db, row)
+
+
+def get_latest_active_task(db: Session) -> dict:
+    row = (
+        db.query(AgentForecast)
+        .filter(AgentForecast.status.in_(("pending", "running")))
+        .order_by(AgentForecast.id.desc())
+        .first()
+    )
+    return {"task": _task_payload(db, row)}
+
+
+def mark_interrupted_tasks() -> int:
+    """服务启动时把上次进程遗留的 pending/running 标记为 interrupted。"""
+    db = SessionLocal()
+    try:
+        rows = (
+            db.query(AgentForecast)
+            .filter(AgentForecast.status.in_(("pending", "running")))
+            .all()
+        )
+        now = datetime.now()
+        for row in rows:
+            row.status = "interrupted"
+            row.error_type = "Interrupted"
+            row.error = "服务重启，任务已中断，请重新发起推断"
+            row.finished_at = now
+        db.commit()
+        return len(rows)
+    finally:
+        db.close()
+
+
+def run_agent_forecast(
+    db: Session,
+    round_id: int,
+    attribute_raw: str | None,
+    model_id,
+    created_by: str | None = None,
+) -> dict:
+    """同步调试入口：阻塞执行并返回完整结果。"""
+    ctx = _prepare_context(db, round_id, attribute_raw, model_id)
+    row = _create_row(db, ctx, created_by)
+    return _execute_row(db, row, ctx)
 
 
 def list_agent_history(db: Session, page: int = 1, page_size: int = 20) -> dict:
@@ -807,13 +1126,18 @@ def list_agent_history(db: Session, page: int = 1, page_size: int = 20) -> dict:
             "total_time_minutes": r.parsed_total_time_minutes,
             "failures_used": r.parsed_failures_used,
             "reason": r.parsed_reason,
+            "layers": r.parsed_layers or [],
+            "layers_check": _layer_check(r),
             "latency_ms": r.latency_ms,
             "tokens_in": r.tokens_in,
             "tokens_out": r.tokens_out,
             "status": r.status,
+            "error_type": r.error_type,
             "error": r.error,
             "created_by": r.created_by,
             "created_at": r.created_at.isoformat() if r.created_at else None,
+            "started_at": r.started_at.isoformat() if r.started_at else None,
+            "finished_at": r.finished_at.isoformat() if r.finished_at else None,
             "request_payload": r.request_payload,
             "raw_response": r.raw_response,
             "rule_result": r.rule_result,

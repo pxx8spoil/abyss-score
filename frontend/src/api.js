@@ -150,7 +150,10 @@ export const apiPreviewForecastAttribute = (payload) => http.post('/admin/foreca
 
 // Agent 推断（大模型）
 export const apiAgentModels = () => http.get('/admin/forecast/agent/models')
-export const apiAgentRun = (payload) => http.post('/admin/forecast/agent/run', payload, { timeout: 240000 })
+export const apiAgentRun = (payload) => http.post('/admin/forecast/agent/run', payload)
+export const apiAgentRunSync = (payload) => http.post('/admin/forecast/agent/run-sync', payload, { timeout: 240000 })
+export const apiAgentTask = (taskId) => http.get(`/admin/forecast/agent/task/${taskId}`)
+export const apiAgentLatestTask = () => http.get('/admin/forecast/agent/task/latest')
 export const apiAgentHistory = (params) => http.get('/admin/forecast/agent/history', { params })
 export const apiAgentPrompt = () => http.get('/admin/forecast/agent/prompt')
 export const apiSaveAgentPrompt = (payload) => http.put('/admin/forecast/agent/prompt', payload)

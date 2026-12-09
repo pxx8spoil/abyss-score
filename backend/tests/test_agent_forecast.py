@@ -1,7 +1,7 @@
-"""Agent 推断五种场景测试。
+"""Agent 推断测试。
 
-覆盖：成功解析（真实 key + 真实 DashScope，需 AGENT_LIVE_TEST=1）、上游报错、
-返回格式不合规、超时、缺 key。
+覆盖：真实调用成功解析（需 AGENT_LIVE_TEST=1）、异步任务成功、异步任务失败、
+上游报错、返回格式不合规（含逐层校验）、超时、缺 key。
 
 运行：
     cd backend
@@ -10,6 +10,7 @@
 """
 import json
 import os
+import time
 
 import pytest
 
@@ -30,8 +31,61 @@ def db():
         session.close()
 
 
+def _layers(top_layer: int, talismans: int = 1) -> list[dict]:
+    return [
+        {
+            "layer": layer,
+            "attempts": "1次",
+            "talismans": talismans,
+            "hp_remaining": 0,
+            "note": "test",
+        }
+        for layer in range(56, top_layer + 1)
+    ]
+
+
+def _valid_content(top_layer: int = 58) -> str:
+    layers = _layers(top_layer)
+    return json.dumps(
+        {
+            "top_layer": top_layer,
+            "total_talismans": sum(item["talismans"] for item in layers),
+            "total_time_minutes": 3.0,
+            "failures_used": 0.0,
+            "reason": "测试用理由",
+            "layers": layers,
+        },
+        ensure_ascii=False,
+    )
+
+
+def _fake_post(content: str):
+    def fake(*_args, **_kwargs):
+        return (
+            {
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 12, "completion_tokens": 34},
+            },
+            8,
+        )
+
+    return fake
+
+
+def _wait_task(db, task_id: int, timeout: float = 30.0) -> dict:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        # MySQL 默认 REPEATABLE READ：结束当前事务才能看到后台线程的提交。
+        db.rollback()
+        task = svc.get_agent_task(db, task_id)
+        if task["status"] in ("success", "error", "interrupted"):
+            return task
+        time.sleep(0.5)
+    raise AssertionError(f"任务 {task_id} 在 {timeout}s 内未完成")
+
+
 def test_success_parse_live(db):
-    """真实调用 DashScope，验证原始输出可被解析为严格 JSON。"""
+    """真实调用 DashScope，验证原始输出可被解析为严格 JSON 且逐层自洽。"""
     if not os.getenv("AGENT_LIVE_TEST"):
         pytest.skip("需要真实 key，设置 AGENT_LIVE_TEST=1 后运行")
     result = svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL, created_by="pytest-live")
@@ -42,13 +96,40 @@ def test_success_parse_live(db):
         "total_talismans": result["rule"]["total_talismans"],
         "total_time_minutes": result["rule"]["total_time_minutes"],
         "failures_used": result["rule"]["failures_used"],
+        "layers": len(result["rule"].get("layers") or []),
     }, ensure_ascii=False))
     assert result["status"] == "success"
-    assert 56 <= result["result"]["top_layer"] <= 74
-    assert 0 <= result["result"]["total_talismans"] <= 100
-    assert 0 <= result["result"]["total_time_minutes"] <= 60
-    assert 0 <= result["result"]["failures_used"] <= 5
-    assert result["result"]["reason"]
+    parsed = result["result"]
+    layers = parsed["layers"]
+    assert 56 <= parsed["top_layer"] <= 74
+    assert len(layers) == parsed["top_layer"] - 55
+    assert [item["layer"] for item in layers] == list(range(56, parsed["top_layer"] + 1))
+    assert abs(sum(item["talismans"] for item in layers) - parsed["total_talismans"]) <= 1
+    assert all(item["attempts"] in ("1次", "1.5次", "2次") for item in layers)
+
+
+def test_async_task_success(db, monkeypatch):
+    monkeypatch.setattr(svc, "_post_chat", _fake_post(_valid_content(58)))
+    submitted = svc.submit_agent_task(db, ROUND_ID, ATTRIBUTE, MODEL, created_by="pytest-async")
+    assert submitted["status"] == "pending"
+    assert submitted["task_id"]
+
+    task = _wait_task(db, submitted["task_id"])
+    assert task["status"] == "success"
+    assert task["result"]["top_layer"] == 58
+    assert len(task["result"]["layers"]) == 3
+    assert task["layers_check"]["ok"] is True
+
+
+def test_async_task_error(db, monkeypatch):
+    def fake_post(*_args, **_kwargs):
+        raise svc.AgentUpstreamError("上游 HTTP 400：model not found")
+
+    monkeypatch.setattr(svc, "_post_chat", fake_post)
+    submitted = svc.submit_agent_task(db, ROUND_ID, ATTRIBUTE, MODEL, created_by="pytest-async")
+    task = _wait_task(db, submitted["task_id"])
+    assert task["status"] == "error"
+    assert "model not found" in (task["error"] or "")
 
 
 def test_upstream_error(db, monkeypatch):
@@ -63,20 +144,29 @@ def test_upstream_error(db, monkeypatch):
 
 
 def test_invalid_response(db, monkeypatch):
-    def fake_post(*_args, **_kwargs):
-        return (
-            {
-                "choices": [{"message": {"content": "抱歉，我无法给出 JSON。"}}],
-                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
-            },
-            12,
-        )
-
-    monkeypatch.setattr(svc, "_post_chat", fake_post)
+    monkeypatch.setattr(svc, "_post_chat", _fake_post("抱歉，我无法给出 JSON。"))
     with pytest.raises(svc.AgentInvalidResponse) as exc:
         svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
     assert exc.value.status_code == 502
     assert "不合规" in str(exc.value)
+
+
+def test_invalid_layers(db, monkeypatch):
+    # 缺少一层
+    broken = json.loads(_valid_content(58))
+    broken["layers"] = broken["layers"][:-1]
+    monkeypatch.setattr(svc, "_post_chat", _fake_post(json.dumps(broken, ensure_ascii=False)))
+    with pytest.raises(svc.AgentInvalidResponse) as exc:
+        svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
+    assert "layers" in str(exc.value)
+
+    # 合计符数偏差超过 1
+    broken = json.loads(_valid_content(58))
+    broken["total_talismans"] = 99
+    monkeypatch.setattr(svc, "_post_chat", _fake_post(json.dumps(broken, ensure_ascii=False)))
+    with pytest.raises(svc.AgentInvalidResponse) as exc:
+        svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
+    assert "逐层补符合计" in str(exc.value)
 
 
 def test_timeout(db, monkeypatch):

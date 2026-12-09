@@ -753,11 +753,33 @@ def get_agent_models(db: Session = Depends(get_db)):
 
 
 @admin_router.post("/forecast/agent/run")
-def run_agent_forecast(payload: dict, db: Session = Depends(get_db)):
-    """用大模型基于同一批历史数据推断，并与规则引擎结论对比。
+def submit_agent_forecast(payload: dict, db: Session = Depends(get_db)):
+    """异步提交推断任务，立即返回 task_id；用 /task/{task_id} 轮询结果。
 
     payload: {round_id, attribute_raw, model_id, created_by?}
     """
+    from app.services import agent_forecast_service
+    if payload.get("round_id") is None:
+        raise HTTPException(400, "缺少 round_id")
+    if payload.get("model_id") in (None, ""):
+        raise HTTPException(400, "缺少 model_id")
+    try:
+        return agent_forecast_service.submit_agent_task(
+            db,
+            round_id=int(payload["round_id"]),
+            attribute_raw=payload.get("attribute_raw"),
+            model_id=payload["model_id"],
+            created_by=payload.get("created_by") or "admin",
+        )
+    except agent_forecast_service.AgentError as e:
+        raise HTTPException(e.status_code, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@admin_router.post("/forecast/agent/run-sync")
+def run_agent_forecast_sync(payload: dict, db: Session = Depends(get_db)):
+    """同步调试接口：阻塞等待模型返回，仅供排查使用。"""
     from app.services import agent_forecast_service
     if payload.get("round_id") is None:
         raise HTTPException(400, "缺少 round_id")
@@ -775,6 +797,23 @@ def run_agent_forecast(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(e.status_code, str(e))
     except ValueError as e:
         raise HTTPException(400, str(e))
+
+
+@admin_router.get("/forecast/agent/task/latest")
+def get_latest_agent_task(db: Session = Depends(get_db)):
+    """返回最近一条 pending/running 任务，供刷新后恢复进度。"""
+    from app.services import agent_forecast_service
+    return agent_forecast_service.get_latest_active_task(db)
+
+
+@admin_router.get("/forecast/agent/task/{task_id}")
+def get_agent_task(task_id: int, db: Session = Depends(get_db)):
+    """查询任务状态与结果（pending/running/success/error/interrupted）。"""
+    from app.services import agent_forecast_service
+    try:
+        return agent_forecast_service.get_agent_task(db, task_id)
+    except agent_forecast_service.AgentError as e:
+        raise HTTPException(e.status_code, str(e))
 
 
 @admin_router.get("/forecast/agent/history")

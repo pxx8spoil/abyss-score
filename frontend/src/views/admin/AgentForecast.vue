@@ -33,13 +33,23 @@
         <el-button
           type="primary"
           :loading="running"
-          :disabled="!attribute.trim() || !modelId || !hasKey"
+          :disabled="!attribute.trim() || !modelId || !hasKey || running"
           @click="run"
-        >开始推断</el-button>
+        >{{ running ? `推断中…（已用 ${elapsed}s）` : '开始推断' }}</el-button>
         <span v-if="!hasKey && models.length" class="warn-text">
           当前模型未配置 {{ selectedModel?.api_key_env || 'API Key' }}，无法调用
         </span>
       </div>
+
+      <el-alert
+        v-if="running"
+        type="info"
+        :closable="false"
+        show-icon
+        class="block"
+        :title="taskStatus === 'pending' ? '任务排队中' : '模型推断中'"
+        :description="`任务 #${activeTaskId} 已用 ${elapsed} 秒，每 2 秒自动刷新；离开页面后任务仍会继续。`"
+      />
 
       <el-alert
         v-if="!modelsLoading && !models.length"
@@ -51,15 +61,17 @@
         description="请检查 agent_model_config 表中是否有 enabled=1 的模型。"
       />
 
-      <el-alert
-        v-if="lastError"
-        type="error"
-        :closable="false"
-        show-icon
-        class="block"
-        title="本次推断失败"
-        :description="lastError"
-      />
+      <template v-if="lastError">
+        <el-alert
+          type="error"
+          :closable="false"
+          show-icon
+          class="block"
+          :title="taskStatus === 'interrupted' ? '任务已中断' : '本次推断失败'"
+          :description="lastError"
+        />
+        <el-button size="small" type="primary" plain :loading="running" @click="run">重试</el-button>
+      </template>
 
       <template v-if="result">
         <el-row :gutter="12" class="compare">
@@ -110,6 +122,69 @@
           <el-descriptions-item label="裁剪说明" :span="2">{{ result.clipping_note }}</el-descriptions-item>
         </el-descriptions>
 
+        <div class="layers-head">
+          <h3>逐层方案对比</h3>
+          <div class="layers-tools">
+            <span class="layer-legend">补符差异：<span class="more">红=模型多给</span>，<span class="less">绿=模型少给</span></span>
+            <el-radio-group v-model="layerOrder" size="small">
+              <el-radio-button label="asc">正序</el-radio-button>
+              <el-radio-button label="desc">倒序</el-radio-button>
+            </el-radio-group>
+          </div>
+        </div>
+        <el-alert
+          v-if="result.layers_check && result.layers_check.talismans_diff !== 0"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="block"
+          :title="`逐层合计 ${result.layers_check.talismans_sum}，与总符 ${result.layers_check.total_talismans} 相差 ${result.layers_check.talismans_diff}（在 ±1 容差内）`"
+        />
+        <el-row :gutter="12">
+          <el-col :xs="24" :lg="12">
+            <el-card shadow="never" class="panel agent">
+              <template #header><strong>模型逐层方案（{{ modelLayers.length }} 层）</strong></template>
+              <el-table
+                :data="modelLayers"
+                border
+                size="small"
+                max-height="520"
+                show-summary
+                :summary-method="modelSummary"
+              >
+                <el-table-column label="层号" prop="layer" width="70" />
+                <el-table-column label="打法" prop="attempts" width="80" />
+                <el-table-column label="补符数" width="90" align="center">
+                  <template #default="{ row }">
+                    <span :class="talismanDiffClass(row)">{{ row.talismans }}</span>
+                  </template>
+                </el-table-column>
+                <el-table-column label="剩余血量" prop="hp_remaining" width="110" align="right" />
+                <el-table-column label="备注" prop="note" min-width="140" show-overflow-tooltip />
+              </el-table>
+            </el-card>
+          </el-col>
+          <el-col :xs="24" :lg="12">
+            <el-card shadow="never" class="panel rule">
+              <template #header><strong>规则引擎逐层方案（{{ ruleRows.length }} 层）</strong></template>
+              <el-table
+                :data="ruleRows"
+                border
+                size="small"
+                max-height="520"
+                show-summary
+                :summary-method="ruleSummary"
+              >
+                <el-table-column label="层号" prop="layer" width="70" />
+                <el-table-column label="打法" prop="attempts" width="80" />
+                <el-table-column label="补符数" prop="talismans" width="90" align="center" />
+                <el-table-column label="剩余血量" prop="hp_remaining" width="110" align="right" />
+                <el-table-column label="备注" prop="note" min-width="140" show-overflow-tooltip />
+              </el-table>
+            </el-card>
+          </el-col>
+        </el-row>
+
         <el-collapse class="block">
           <el-collapse-item title="模型原始输出">
             <pre class="raw">{{ result.raw_response }}</pre>
@@ -141,9 +216,15 @@
         <el-table-column type="expand">
           <template #default="{ row }">
             <div class="expand">
-              <div v-if="row.error" class="warn-text">错误：{{ row.error }}</div>
+              <div v-if="row.error" class="warn-text">
+                错误{{ row.error_type ? `（${row.error_type}）` : '' }}：{{ row.error }}
+              </div>
               <div class="expand-title">原始响应</div>
               <pre class="raw">{{ row.raw_response || '—' }}</pre>
+              <div class="expand-title">逐层方案</div>
+              <pre class="raw">{{ pretty(row.layers) }}</pre>
+              <div class="expand-title">规则引擎结论</div>
+              <pre class="raw">{{ pretty(row.rule_result) }}</pre>
               <div class="expand-title">请求（已脱敏）</div>
               <pre class="raw">{{ pretty(row.request_payload) }}</pre>
             </div>
@@ -171,7 +252,7 @@
         <el-table-column label="失败" width="70" align="center" prop="failures_used" />
         <el-table-column label="状态" width="80" align="center">
           <template #default="{ row }">
-            <el-tag :type="row.status === 'success' ? 'success' : 'danger'" size="small">{{ row.status }}</el-tag>
+            <el-tag :type="statusType(row.status)" size="small">{{ row.status }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column label="Token" width="110" align="center">
@@ -213,13 +294,16 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   apiAgentHistory,
+  apiAgentLatestTask,
   apiAgentModels,
   apiAgentPrompt,
   apiAgentRun,
+  apiAgentTask,
   apiForecastCurrent,
   apiSaveAgentPrompt,
 } from '../../api'
@@ -228,10 +312,11 @@ import { useIdentityStore } from '../../stores/identity'
 
 const season = useSeasonStore()
 const identity = useIdentityStore()
+const route = useRoute()
+const router = useRouter()
 
 const loading = ref(false)
 const modelsLoading = ref(false)
-const running = ref(false)
 const savingPrompt = ref(false)
 const models = ref([])
 const modelId = ref(null)
@@ -239,6 +324,16 @@ const attribute = ref('')
 const roundInfo = ref(null)
 const result = ref(null)
 const lastError = ref('')
+const activeTaskId = ref(null)
+const taskStatus = ref('')
+const elapsed = ref(0)
+const layerOrder = ref('asc')
+let pollTimer = null
+let elapsedTimer = null
+let runStartedAt = 0
+let polling = false
+
+const running = computed(() => ['pending', 'running'].includes(taskStatus.value))
 
 const promptActive = ref(null)
 const promptVersions = ref([])
@@ -250,6 +345,52 @@ const history = reactive({ items: [], total: 0, page: 1, page_size: 10 })
 
 const selectedModel = computed(() => models.value.find((m) => m.id === modelId.value) || null)
 const hasKey = computed(() => !!selectedModel.value?.has_key)
+
+const ruleLayerMap = computed(() => {
+  const map = {}
+  for (const layer of result.value?.rule?.layers || []) map[layer.layer] = layer
+  return map
+})
+
+function sortLayers(layers) {
+  const rows = [...(layers || [])]
+  rows.sort((a, b) => (layerOrder.value === 'asc' ? a.layer - b.layer : b.layer - a.layer))
+  return rows
+}
+
+const modelLayers = computed(() => sortLayers(result.value?.result?.layers))
+
+const ruleRows = computed(() => {
+  return sortLayers(result.value?.rule?.layers).map((layer) => ({
+    ...layer,
+    hp_remaining: layer.hp_remaining ?? '—',
+    note: layer.note || `耗时 ${layer.time_minutes ?? '—'} 分 / 额外失败 ${layer.failure_cost ?? '—'}`,
+  }))
+})
+
+function talismanDiffClass(row) {
+  const rule = ruleLayerMap.value[row.layer]
+  if (!rule || rule.talismans === null || rule.talismans === undefined) return ''
+  if (row.talismans > rule.talismans) return 'more'
+  if (row.talismans < rule.talismans) return 'less'
+  return ''
+}
+
+function summaryRows(columns, data, totalLabel) {
+  return columns.map((column, index) => {
+    if (index === 0) return `${totalLabel}（${data.length} 层）`
+    if (column.label === '补符数') return data.reduce((sum, row) => sum + Number(row.talismans || 0), 0)
+    return ''
+  })
+}
+
+function modelSummary(params) {
+  return summaryRows(params.columns, params.data, '合计')
+}
+
+function ruleSummary(params) {
+  return summaryRows(params.columns, params.data, '合计')
+}
 
 async function loadModels() {
   modelsLoading.value = true
@@ -310,6 +451,91 @@ async function loadAll() {
   } finally {
     loading.value = false
   }
+  await restoreActiveTask()
+}
+
+function stopTimers() {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+  if (elapsedTimer) {
+    clearInterval(elapsedTimer)
+    elapsedTimer = null
+  }
+}
+
+function clearTaskQuery() {
+  if (route.query.task_id === undefined) return
+  const query = { ...route.query }
+  delete query.task_id
+  router.replace({ query })
+}
+
+function startTimers(taskId, status, createdAt) {
+  stopTimers()
+  activeTaskId.value = taskId
+  taskStatus.value = status || 'pending'
+  runStartedAt = createdAt ? new Date(createdAt).getTime() : Date.now()
+  elapsed.value = Math.max(0, Math.floor((Date.now() - runStartedAt) / 1000))
+  if (route.query.task_id !== String(taskId)) {
+    router.replace({ query: { ...route.query, task_id: String(taskId) } })
+  }
+  elapsedTimer = setInterval(() => {
+    elapsed.value = Math.max(0, Math.floor((Date.now() - runStartedAt) / 1000))
+  }, 1000)
+  pollTimer = setInterval(pollTask, 2000)
+  pollTask()
+}
+
+async function pollTask() {
+  if (!activeTaskId.value || polling) return
+  polling = true
+  try {
+    const task = await apiAgentTask(activeTaskId.value)
+    taskStatus.value = task.status
+    if (task.created_at && ['pending', 'running'].includes(task.status)) {
+      runStartedAt = new Date(task.created_at).getTime()
+    }
+    if (task.status === 'success') {
+      result.value = task
+      lastError.value = ''
+      stopTimers()
+      clearTaskQuery()
+      ElMessage.success(`任务 #${task.task_id} 推断完成`)
+      await loadHistory(1)
+    } else if (task.status === 'error' || task.status === 'interrupted') {
+      result.value = null
+      lastError.value = task.error_type ? `${task.error_type}: ${task.error || ''}` : (task.error || '推断失败，请重试')
+      stopTimers()
+      clearTaskQuery()
+      await loadHistory(1)
+    }
+  } catch (e) {
+    lastError.value = e.message
+    stopTimers()
+    clearTaskQuery()
+    ElMessage.error(e.message)
+  } finally {
+    polling = false
+  }
+}
+
+async function restoreActiveTask() {
+  const queryTaskId = Number(route.query.task_id)
+  if (queryTaskId) {
+    startTimers(queryTaskId, 'pending')
+    return
+  }
+  try {
+    const payload = await apiAgentLatestTask()
+    const task = payload.task
+    if (task && ['pending', 'running'].includes(task.status)) {
+      startTimers(task.task_id, task.status, task.created_at)
+    }
+  } catch {
+    // 没有未完成任务时忽略
+  }
 }
 
 async function run() {
@@ -317,23 +543,21 @@ async function run() {
     ElMessage.warning('请先填写本周属性')
     return
   }
-  running.value = true
   lastError.value = ''
+  result.value = null
   try {
-    result.value = await apiAgentRun({
+    const task = await apiAgentRun({
       round_id: roundInfo.value?.round_id || season.currentRoundId,
       attribute_raw: attribute.value.trim(),
       model_id: modelId.value,
       created_by: identity.label || 'admin',
     })
-    ElMessage.success('Agent 推断完成')
-    await loadHistory(1)
+    ElMessage.success(`任务已提交（#${task.task_id}）`)
+    startTimers(task.task_id, task.status || 'pending', task.created_at)
   } catch (e) {
     lastError.value = e.message
+    taskStatus.value = 'error'
     ElMessage.error(e.message)
-    await loadHistory(1)
-  } finally {
-    running.value = false
   }
 }
 
@@ -418,12 +642,21 @@ function pretty(value) {
   return typeof value === 'string' ? value : JSON.stringify(value, null, 2)
 }
 
+function statusType(status) {
+  if (status === 'success') return 'success'
+  if (status === 'running') return 'warning'
+  if (status === 'pending') return 'info'
+  if (status === 'interrupted') return 'info'
+  return 'danger'
+}
+
 function formatTime(value) {
   if (!value) return '—'
   return String(value).replace('T', ' ').slice(0, 19)
 }
 
 onMounted(loadAll)
+onUnmounted(stopTimers)
 </script>
 
 <style scoped>
@@ -438,6 +671,14 @@ onMounted(loadAll)
 .warn-text { color: #f56c6c; }
 .tip { color: #909399; font-size: 12px; }
 .compare { margin: 8px 0; }
+.layers-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 18px 0 8px; }
+.layers-head h3 { margin: 0; }
+.layers-tools { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.layer-legend { color: #909399; font-size: 12px; }
+.layer-legend .more { color: #f56c6c; font-weight: 600; }
+.layer-legend .less { color: #67c23a; font-weight: 600; }
+.more { color: #f56c6c; font-weight: 600; }
+.less { color: #67c23a; font-weight: 600; }
 .panel { height: 100%; }
 .panel.agent { border-top: 3px solid #409eff; }
 .panel.diff { border-top: 3px solid #e6a23c; }

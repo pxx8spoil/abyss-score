@@ -54,6 +54,12 @@ _NEW_COLUMNS = {
         ("`trigger`", "VARCHAR(16) NOT NULL DEFAULT 'auto'"),
         ("created_by", "VARCHAR(64) NULL"),
     ],
+    "agent_forecast": [
+        ("parsed_layers", "JSON NULL"),
+        ("started_at", "DATETIME NULL"),
+        ("finished_at", "DATETIME NULL"),
+        ("error_type", "VARCHAR(64) NULL"),
+    ],
 }
 
 
