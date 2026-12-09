@@ -256,7 +256,7 @@ def list_bosses_grouped(
         canonical = row.alias_of or row.canonical_name
         grouped[(row.season_id, canonical)].append((row, season))
 
-    occurrences = _occurrence_records(db)
+    occurrences = _occurrence_records(db, season_id)
     by_canonical: dict[str, list[dict]] = defaultdict(list)
     for item in occurrences:
         by_canonical[normalize_name(item["canonical"])].append(item)
@@ -321,14 +321,14 @@ def list_bosses_grouped(
             "duplicate_reasons": [],
         })
 
-    # 重复检测：同名规范名、别名冲突、别名与其它规范名重名
-    canonical_to_group: dict[str, str] = {}
+    # 重复检测：同名规范名、别名冲突、别名与其它规范名重名；按赛季分别判断
+    canonical_to_group: dict[tuple[int, str], str] = {}
     for group in out:
-        canonical_to_group[normalize_name(group["canonical_name"])] = group["canonical_name"]
-    alias_owners: dict[str, set[str]] = defaultdict(set)
+        canonical_to_group[(group["season_id"], normalize_name(group["canonical_name"]))] = group["canonical_name"]
+    alias_owners: dict[tuple[int, str], set[str]] = defaultdict(set)
     for group in out:
         for alias in group["aliases"]:
-            alias_owners[normalize_name(alias)].add(group["canonical_name"])
+            alias_owners[(group["season_id"], normalize_name(alias))].add(group["canonical_name"])
 
     duplicates: list[dict] = []
     for group in out:
@@ -339,21 +339,23 @@ def list_bosses_grouped(
             duplicates.append({
                 "type": "same_canonical",
                 "name": group["canonical_name"],
+                "season_id": group["season_id"],
                 "season_code": group["season_code"],
                 "row_ids": [r["id"] for r in same_name_rows],
             })
         for alias in group["aliases"]:
             key = normalize_name(alias)
-            owners = alias_owners.get(key, set())
+            owners = alias_owners.get((group["season_id"], key), set())
             if len(owners) > 1:
                 reasons.append(f"别名「{alias}」同时归属：{'、'.join(sorted(owners))}")
                 duplicates.append({
                     "type": "alias_conflict",
                     "name": alias,
+                    "season_id": group["season_id"],
                     "season_code": group["season_code"],
                     "canonicals": sorted(owners),
                 })
-            other = canonical_to_group.get(key)
+            other = canonical_to_group.get((group["season_id"], key))
             if other and other != group["canonical_name"]:
                 reasons.append(f"别名「{alias}」与其它规范名重复")
         group["duplicate"] = bool(reasons)
@@ -369,6 +371,9 @@ def list_bosses_grouped(
         "rows": out,
         "duplicates": duplicates,
         "stats": stats,
+        "scope": "season" if season_id is not None else "all",
+        "season_id": season_id,
+        "scope_label": "单赛季视图" if season_id is not None else "全量视图（跨赛季）",
         "unmatched_occurrences": sum(1 for x in occurrences if x["match_type"] == "unmatched"),
     }
 

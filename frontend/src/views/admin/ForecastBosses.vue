@@ -4,7 +4,10 @@
       <div class="head">
         <div>
           <h2>赛季 Boss 名单</h2>
-          <div class="sub">按规范名归并展示；别名不单独占行。只有 confirmed 且启用的记录参与匹配。</div>
+          <div class="sub">
+            按规范名归并展示；别名不单独占行。只有 confirmed 且启用的记录参与匹配。
+            <el-tag v-if="groupedScope === 'all'" type="warning" size="small" style="margin-left: 8px">全量视图（跨赛季）</el-tag>
+          </div>
         </div>
         <div class="actions">
           <el-button type="primary" @click="openCreate">新增 Boss</el-button>
@@ -281,6 +284,7 @@ const previewing = ref(false)
 const seasons = ref([])
 const rows = ref([])
 const duplicates = ref([])
+const groupedScope = ref('season')
 const stats = ref({ confirmed: 0, draft: 0, disabled: 0, total: 0 })
 const seasonId = ref(null)
 const status = ref('')
@@ -349,6 +353,7 @@ async function loadBosses() {
     })
     rows.value = (data.rows || []).map((row, idx) => ({ ...row, group_key: `${row.season_id}-${row.canonical_name}-${idx}` }))
     duplicates.value = data.duplicates || []
+    groupedScope.value = data.scope || (seasonId.value ? 'season' : 'all')
     stats.value = data.stats || { confirmed: 0, draft: 0, disabled: 0, total: rows.value.length }
   } catch (e) {
     ElMessage.error(e.message)
