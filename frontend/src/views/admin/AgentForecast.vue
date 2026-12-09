@@ -30,6 +30,16 @@
             <span class="model-id">{{ m.model_id }}</span>
           </el-option>
         </el-select>
+        <span class="attr-label">内部思考</span>
+        <el-switch
+          :model-value="!!selectedModel?.params?.enable_thinking"
+          :loading="thinkingSaving"
+          :disabled="!selectedModel || running"
+          inline-prompt
+          active-text="开"
+          inactive-text="关"
+          @change="toggleThinking"
+        />
         <el-button
           type="primary"
           :loading="running"
@@ -122,10 +132,20 @@
           <el-descriptions-item label="历史样本">{{ result.historical_samples?.length ?? 0 }} 个历史周</el-descriptions-item>
           <el-descriptions-item label="裁剪说明" :span="2">{{ result.clipping_note }}</el-descriptions-item>
           <el-descriptions-item label="重试次数">{{ result.retry_count ?? 0 }}</el-descriptions-item>
+          <el-descriptions-item label="思考/自洽重试">{{ result.retry_thinking ?? 0 }} / {{ result.retry_consistency ?? 0 }}</el-descriptions-item>
           <el-descriptions-item label="finish_reason">{{ result.finish_reason || '—' }}</el-descriptions-item>
           <el-descriptions-item label="推理 Token">{{ result.reasoning_tokens ?? '—' }}</el-descriptions-item>
           <el-descriptions-item label="max_tokens">{{ result.max_tokens ?? '—' }}</el-descriptions-item>
         </el-descriptions>
+
+        <el-alert
+          v-if="result.totals_corrected"
+          type="warning"
+          :closable="false"
+          show-icon
+          class="block"
+          :title="result.totals_warning || `总数已按逐层修正（原 ${result.totals_original} → ${result.result?.total_talismans}）`"
+        />
 
         <div class="layers-head">
           <h3>逐层方案对比</h3>
@@ -227,6 +247,17 @@
               <div v-if="row.error" class="warn-text">
                 错误{{ row.error_type ? `（${row.error_type}）` : '' }}：{{ row.error }}
               </div>
+              <el-alert
+                v-if="row.totals_corrected"
+                type="warning"
+                :closable="false"
+                show-icon
+                class="block"
+                :title="row.totals_warning || `总数已按逐层修正（原 ${row.totals_original} → ${row.total_talismans}）`"
+              />
+              <div v-if="row.status === 'success'" class="error-meta">
+                重试 {{ row.retry_count ?? 0 }} 次（思考 {{ row.retry_thinking ?? 0 }} / 自洽 {{ row.retry_consistency ?? 0 }}）· finish_reason={{ row.finish_reason || '—' }} · 推理 Token {{ row.reasoning_tokens ?? '—' }}
+              </div>
               <div class="expand-title">原始响应</div>
               <pre class="raw">{{ row.raw_response || '—' }}</pre>
               <div class="expand-title">逐层方案</div>
@@ -318,7 +349,12 @@
           <template #default="{ row }">v{{ row.prompt_version ?? '—' }}</template>
         </el-table-column>
         <el-table-column label="最高层" width="80" align="center" prop="top_layer" />
-        <el-table-column label="总符" width="70" align="center" prop="total_talismans" />
+        <el-table-column label="总符" width="100" align="center">
+          <template #default="{ row }">
+            {{ row.total_talismans ?? '—' }}
+            <el-tag v-if="row.totals_corrected" type="warning" size="small">已修正</el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="逐层摘要" width="120" align="center">
           <template #default="{ row }">{{ layerSummary(row) }}</template>
         </el-table-column>
@@ -380,6 +416,7 @@ import {
   apiAgentPrompt,
   apiAgentRun,
   apiAgentTask,
+  apiAgentUpdateModel,
   apiForecastCurrent,
   apiSaveAgentPrompt,
 } from '../../api'
@@ -418,6 +455,8 @@ const errorMetaText = computed(() => {
   if (m.completion_tokens !== null && m.completion_tokens !== undefined) parts.push(`completion_tokens=${m.completion_tokens}`)
   if (m.reasoning_tokens !== null && m.reasoning_tokens !== undefined) parts.push(`reasoning_tokens=${m.reasoning_tokens}`)
   if (m.retry_count !== null && m.retry_count !== undefined) parts.push(`retry_count=${m.retry_count}`)
+  if (m.retry_thinking !== null && m.retry_thinking !== undefined) parts.push(`retry_thinking=${m.retry_thinking}`)
+  if (m.retry_consistency !== null && m.retry_consistency !== undefined) parts.push(`retry_consistency=${m.retry_consistency}`)
   if (m.max_tokens !== null && m.max_tokens !== undefined) parts.push(`max_tokens=${m.max_tokens}`)
   return parts.join(' · ')
 })
@@ -432,6 +471,22 @@ const history = reactive({ items: [], total: 0, page: 1, page_size: 10 })
 
 const selectedModel = computed(() => models.value.find((m) => m.id === modelId.value) || null)
 const hasKey = computed(() => !!selectedModel.value?.has_key)
+const thinkingSaving = ref(false)
+
+async function toggleThinking(value) {
+  if (!selectedModel.value) return
+  thinkingSaving.value = true
+  try {
+    const updated = await apiAgentUpdateModel(selectedModel.value.id, { enable_thinking: !!value })
+    const index = models.value.findIndex((m) => m.id === updated.id)
+    if (index >= 0) models.value[index] = updated
+    ElMessage.success(value ? '已开启内部思考' : '已关闭内部思考')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    thinkingSaving.value = false
+  }
+}
 
 const ruleLayerMap = computed(() => {
   const map = {}
@@ -668,6 +723,8 @@ async function pollTask() {
         completion_tokens: task.tokens_out,
         reasoning_tokens: task.reasoning_tokens,
         retry_count: task.retry_count,
+        retry_thinking: task.retry_thinking,
+        retry_consistency: task.retry_consistency,
         max_tokens: task.max_tokens,
       }
       stopTimers()

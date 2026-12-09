@@ -43,7 +43,7 @@ from app.services.talisman_forecast.d1_reverse import reverse_all_samples
 from app.services.talisman_forecast.service import compute_forecast
 
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-DEFAULT_TIMEOUT_SECONDS = 300
+DEFAULT_TIMEOUT_SECONDS = int(os.getenv("ABYSS_AGENT_TIMEOUT", "480"))
 MAX_HISTORY_ROUNDS = 6
 MAX_LAYERS_PER_ROUND = 12
 MAX_MODEL_WORKERS = max(1, int(os.getenv("ABYSS_AGENT_MAX_WORKERS", "4")))
@@ -107,12 +107,14 @@ def _default_models() -> list[dict]:
                 "max_tokens": 4096,
                 "json_mode": True,
                 "response_format": {"type": "json_object"},
+                "enable_thinking": False,
             },
             "sort_order": 1,
             "note": (
                 "显示名 Qwen3.8-max；真实 model_id=qwen3.8-max（DashScope 实测可用）；"
                 "reasoning token 计数口径与 max_tokens 不一致，实测 tokens_out 可达 8394；"
-                "已开启 structured output（json_mode=true，实测支持）。"
+                "已开启 structured output（json_mode=true）；默认关闭内部思考（enable_thinking=false），"
+                "关闭思考可避免 reasoning 吃满输出额度。"
             ),
         },
         {
@@ -129,12 +131,14 @@ def _default_models() -> list[dict]:
                 "max_tokens": 12288,
                 "json_mode": True,
                 "response_format": {"type": "json_object"},
+                "enable_thinking": False,
             },
             "sort_order": 2,
             "note": (
                 "显示名 Qwen4-max；真实 model_id=qwen4-max（DashScope 实测可用）；"
                 "reasoning 模型，空正文会自动提额重试（上限 16384）；"
-                "已开启 structured output（json_mode=true，实测支持）。"
+                "已开启 structured output（json_mode=true）；默认关闭内部思考（enable_thinking=false），"
+                "关闭思考可避免 reasoning 吃满输出额度。"
             ),
         },
     ]
@@ -211,6 +215,8 @@ def ensure_defaults(db: Session) -> None:
             params["max_tokens"] = wanted
         if params.get("json_mode") is None:
             params["json_mode"] = True
+        if params.get("enable_thinking") is None:
+            params["enable_thinking"] = False
         if params.get("json_mode") and "response_format" not in params:
             params["response_format"] = {"type": "json_object"}
         row.params = params
@@ -291,6 +297,18 @@ def list_models(db: Session) -> dict:
         "models": [_model_dict(m) for m in rows],
         "default_model_id": default.id if default else None,
     }
+
+
+def update_model_params(db: Session, model_id, *, enable_thinking: bool | None = None) -> dict:
+    """更新模型参数（当前仅支持内部思考开关），其余参数保持不动。"""
+    model = resolve_model(db, model_id)
+    params = dict(model.params or {})
+    if enable_thinking is not None:
+        params["enable_thinking"] = bool(enable_thinking)
+    model.params = params
+    db.commit()
+    db.refresh(model)
+    return _model_dict(model)
 
 
 def resolve_model(db: Session, model_id) -> AgentModelConfig:
@@ -858,10 +876,6 @@ def _parse_agent_output(text: str) -> dict:
         raise AgentInvalidResponse("模型返回不合规：layers 未覆盖到 top_layer 的每一层")
 
     layers_sum = sum(layer["talismans"] for layer in layers)
-    if abs(layers_sum - int(total_talismans)) > 1:
-        raise AgentInvalidResponse(
-            f"模型返回不合规：逐层补符合计 {layers_sum} 与 total_talismans {int(total_talismans)} 相差超过 1"
-        )
 
     return {
         "top_layer": int(top_layer),
@@ -870,6 +884,12 @@ def _parse_agent_output(text: str) -> dict:
         "failures_used": round(failures, 2),
         "reason": reason[:1000],
         "layers": layers,
+        "talismans_sum": layers_sum,
+        "talismans_diff": layers_sum - int(total_talismans),
+        "totals_corrected": False,
+        "totals_original": None,
+        "totals_corrected_from": None,
+        "totals_warning": None,
     }
 
 
@@ -970,6 +990,11 @@ def _mark_row_error(
     finish_reason: str | None = None,
     reasoning_tokens: int | None = None,
     retry_count: int = 0,
+    retry_thinking: int = 0,
+    retry_consistency: int = 0,
+    totals_corrected: bool = False,
+    totals_original: int | None = None,
+    totals_warning: str | None = None,
 ) -> None:
     try:
         db.rollback()
@@ -990,6 +1015,11 @@ def _mark_row_error(
     row.finish_reason = finish_reason
     row.reasoning_tokens = reasoning_tokens
     row.retry_count = retry_count or 0
+    row.retry_thinking = retry_thinking or 0
+    row.retry_consistency = retry_consistency or 0
+    row.totals_corrected = bool(totals_corrected)
+    row.totals_original = totals_original
+    row.totals_warning = totals_warning
     row.finished_at = datetime.now()
     db.commit()
 
@@ -1004,14 +1034,18 @@ def _layer_check(row: AgentForecast) -> dict | None:
         if row.parsed_top_layer is not None
         else 0
     )
-    diff = total - int(row.parsed_total_talismans or 0)
+    final_total = int(row.parsed_total_talismans or 0)
+    raw_total = int(row.totals_original) if row.totals_corrected and row.totals_original is not None else final_total
     return {
         "layers_count": len(layers),
         "expected_layers": expected,
         "talismans_sum": total,
         "total_talismans": row.parsed_total_talismans,
-        "talismans_diff": diff,
-        "ok": abs(diff) <= 1 and len(layers) == expected,
+        "talismans_diff": total - final_total,
+        "raw_total_talismans": raw_total,
+        "talismans_diff_raw": total - raw_total,
+        "totals_corrected": bool(row.totals_corrected),
+        "ok": abs(total - final_total) <= 1 and len(layers) == expected,
     }
 
 
@@ -1033,6 +1067,10 @@ def _task_payload(db: Session, row: AgentForecast | None) -> dict | None:
             "failures_used": row.parsed_failures_used,
             "reason": row.parsed_reason,
             "layers": row.parsed_layers or [],
+            "totals_corrected": bool(row.totals_corrected),
+            "totals_original": row.totals_original,
+            "totals_corrected_from": row.totals_original,
+            "totals_warning": row.totals_warning,
         }
     diff = None
     if result:
@@ -1073,6 +1111,11 @@ def _task_payload(db: Session, row: AgentForecast | None) -> dict | None:
         "finish_reason": row.finish_reason,
         "reasoning_tokens": row.reasoning_tokens,
         "retry_count": row.retry_count or 0,
+        "retry_thinking": row.retry_thinking or 0,
+        "retry_consistency": row.retry_consistency or 0,
+        "totals_corrected": bool(row.totals_corrected),
+        "totals_original": row.totals_original,
+        "totals_warning": row.totals_warning,
         "max_tokens": (model.params or {}).get("max_tokens") if model else None,
         "error_type": row.error_type,
         "error": row.error,
@@ -1144,6 +1187,11 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
     finish_reason = None
     reasoning_tokens = None
     retry_count = 0
+    retry_thinking = 0
+    retry_consistency = 0
+    totals_corrected = False
+    totals_original = None
+    totals_warning = None
     try:
         row.status = "running"
         row.started_at = datetime.now()
@@ -1190,7 +1238,7 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
 
         if not parts["content"] and parts["reasoning"]:
             # 空正文 + 有推理：仅本次请求提额重试一次，不改全局配置。
-            retry_count = 1
+            retry_thinking = 1
             retry_max_tokens = min(RETRY_MAX_TOKENS, (max_tokens or 4096) * 2)
             retry_messages = messages + [{"role": "user", "content": RETRY_INSTRUCTION}]
             data, retry_latency = _post_chat(
@@ -1223,6 +1271,49 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
         except AgentInvalidResponse as exc:
             raise AgentInvalidResponse(f"{exc}{_diag_suffix(parts, used_max_tokens)}") from exc
 
+        if abs(parsed["talismans_sum"] - parsed["total_talismans"]) > 1:
+            # 逐层结构合规但总数不符：反馈给模型，仅本次请求重试一次。
+            retry_consistency = 1
+            feedback = (
+                f"你的逐层补符合计为 {parsed['talismans_sum']}，与声明的 "
+                f"total_talismans={parsed['total_talismans']} 不符，请修正后重新输出完整 JSON。"
+            )
+            consistency_messages = messages + [{"role": "user", "content": feedback}]
+            data, retry_latency = _post_chat(
+                model, consistency_messages, timeout, max_tokens_override=used_max_tokens
+            )
+            latency_ms += retry_latency
+            parts = _message_parts(data)
+            tokens_in = (tokens_in or 0) + (parts["tokens_in"] or 0)
+            tokens_out = (tokens_out or 0) + (parts["tokens_out"] or 0)
+            finish_reason = parts["finish_reason"]
+            reasoning_tokens = parts["reasoning_tokens"]
+            raw_text = parts["content"] or parts["reasoning"]
+            if not parts["content"]:
+                raise AgentInvalidResponse(
+                    "模型返回不合规：自洽重试后 content 为空" + _diag_suffix(parts, used_max_tokens)
+                )
+            try:
+                parsed = _parse_agent_output(str(raw_text))
+            except AgentInvalidResponse as exc:
+                raise AgentInvalidResponse(f"{exc}{_diag_suffix(parts, used_max_tokens)}") from exc
+
+            if abs(parsed["talismans_sum"] - parsed["total_talismans"]) > 1:
+                original_total = parsed["total_talismans"]
+                corrected_total = parsed["talismans_sum"]
+                parsed["total_talismans"] = corrected_total
+                parsed["totals_corrected"] = True
+                parsed["totals_original"] = original_total
+                parsed["totals_corrected_from"] = original_total
+                parsed["totals_warning"] = (
+                    f"总数已按逐层修正（原 {original_total} → {corrected_total}）"
+                )
+                totals_corrected = True
+                totals_original = original_total
+                totals_warning = parsed["totals_warning"]
+
+        retry_count = retry_thinking + retry_consistency
+
         row.status = "success"
         row.raw_response = str(raw_text)
         row.parsed_top_layer = parsed["top_layer"]
@@ -1237,6 +1328,11 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
         row.finish_reason = finish_reason
         row.reasoning_tokens = reasoning_tokens
         row.retry_count = retry_count
+        row.retry_thinking = retry_thinking
+        row.retry_consistency = retry_consistency
+        row.totals_corrected = totals_corrected
+        row.totals_original = totals_original
+        row.totals_warning = totals_warning
         row.finished_at = datetime.now()
         row.error_type = None
         row.error = None
@@ -1255,7 +1351,12 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
             tokens_out=tokens_out,
             finish_reason=finish_reason,
             reasoning_tokens=reasoning_tokens,
-            retry_count=retry_count,
+            retry_count=retry_thinking + retry_consistency,
+            retry_thinking=retry_thinking,
+            retry_consistency=retry_consistency,
+            totals_corrected=totals_corrected,
+            totals_original=totals_original,
+            totals_warning=totals_warning,
         )
         raise
 
@@ -1407,6 +1508,11 @@ def list_agent_history(db: Session, page: int = 1, page_size: int = 20) -> dict:
             "finish_reason": r.finish_reason,
             "reasoning_tokens": r.reasoning_tokens,
             "retry_count": r.retry_count or 0,
+            "retry_thinking": r.retry_thinking or 0,
+            "retry_consistency": r.retry_consistency or 0,
+            "totals_corrected": bool(r.totals_corrected),
+            "totals_original": r.totals_original,
+            "totals_warning": r.totals_warning,
             "status": r.status,
             "error_type": r.error_type,
             "error": r.error,

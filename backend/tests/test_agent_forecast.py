@@ -161,13 +161,74 @@ def test_invalid_layers(db, monkeypatch):
         svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
     assert "layers" in str(exc.value)
 
-    # 合计符数偏差超过 1
+def test_totals_consistency_retry_fixed(db, monkeypatch):
+    """总数与逐层不符时先反馈重试；第二次自洽则直接成功，不做修正。"""
     broken = json.loads(_valid_content(58))
     broken["total_talismans"] = 99
-    monkeypatch.setattr(svc, "_post_chat", _fake_post(json.dumps(broken, ensure_ascii=False)))
-    with pytest.raises(svc.AgentInvalidResponse) as exc:
-        svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
-    assert "逐层补符合计" in str(exc.value)
+    calls = {"n": 0}
+
+    def fake_post(*_args, **_kwargs):
+        calls["n"] += 1
+        content = broken if calls["n"] == 1 else json.loads(_valid_content(58))
+        return (
+            {
+                "choices": [
+                    {"message": {"content": json.dumps(content, ensure_ascii=False)}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+            },
+            8,
+        )
+
+    monkeypatch.setattr(svc, "_post_chat", fake_post)
+    result = svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
+    assert result["status"] == "success"
+    assert result["retry_count"] == 1
+    assert result["retry_thinking"] == 0
+    assert result["retry_consistency"] == 1
+    assert result["totals_corrected"] is False
+    assert result["result"]["total_talismans"] == 3
+    assert calls["n"] == 2
+
+
+def test_totals_consistency_correction(db, monkeypatch):
+    """两轮都不自洽时以逐层为准覆盖总数，并记录修正字段。"""
+    first = json.loads(_valid_content(58))
+    first["total_talismans"] = 99
+    second = json.loads(_valid_content(58))
+    second["total_talismans"] = 50
+    calls = {"n": 0}
+
+    def fake_post(*_args, **_kwargs):
+        calls["n"] += 1
+        content = first if calls["n"] == 1 else second
+        return (
+            {
+                "choices": [
+                    {"message": {"content": json.dumps(content, ensure_ascii=False)}, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20},
+            },
+            8,
+        )
+
+    monkeypatch.setattr(svc, "_post_chat", fake_post)
+    result = svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
+    assert result["status"] == "success"
+    assert calls["n"] == 2
+    assert result["retry_consistency"] == 1
+    assert result["totals_corrected"] is True
+    assert result["totals_original"] == 50
+    assert "总数已按逐层修正" in result["totals_warning"]
+    parsed = result["result"]
+    assert parsed["total_talismans"] == 3
+    assert parsed["totals_corrected"] is True
+    assert parsed["totals_original"] == 50
+    assert parsed["totals_corrected_from"] == 50
+    assert result["layers_check"]["talismans_sum"] == 3
+    assert result["layers_check"]["raw_total_talismans"] == 50
+    assert result["layers_check"]["totals_corrected"] is True
+    assert result["layers_check"]["ok"] is True
 
 
 def test_empty_content_retry_success(db, monkeypatch):

@@ -845,6 +845,18 @@ def get_agent_models(db: Session = Depends(get_db)):
     return agent_forecast_service.list_models(db)
 
 
+@admin_router.patch("/forecast/agent/models/{model_id}")
+def update_agent_model(model_id: str, payload: dict, db: Session = Depends(get_db)):
+    """更新模型参数（当前仅支持 enable_thinking 开关）。"""
+    from app.services import agent_forecast_service
+    try:
+        return agent_forecast_service.update_model_params(
+            db, model_id, enable_thinking=payload.get("enable_thinking")
+        )
+    except agent_forecast_service.AgentError as e:
+        raise HTTPException(e.status_code, str(e))
+
+
 @admin_router.post("/forecast/agent/run")
 def submit_agent_forecast(payload: dict, db: Session = Depends(get_db)):
     """异步提交推断任务，立即返回 task_id；用 /task/{task_id} 轮询结果。

@@ -71,6 +71,11 @@ _NEW_COLUMNS = {
         ("finish_reason", "VARCHAR(32) NULL"),
         ("reasoning_tokens", "INT NULL"),
         ("retry_count", "INT NOT NULL DEFAULT 0"),
+        ("retry_thinking", "INT NOT NULL DEFAULT 0"),
+        ("retry_consistency", "INT NOT NULL DEFAULT 0"),
+        ("totals_corrected", "TINYINT(1) NOT NULL DEFAULT 0"),
+        ("totals_original", "INT NULL"),
+        ("totals_warning", "TEXT NULL"),
     ],
 }
 
