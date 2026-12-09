@@ -678,6 +678,59 @@ def list_forecast_records(
         raise HTTPException(400, str(e))
 
 
+# ===== 属性等级 / 别名配置 =====
+@admin_router.get("/forecast/attributes")
+def get_attribute_config(db: Session = Depends(get_db)):
+    """属性等级配置：当前值、默认值、最近变更日志。"""
+    from app.services import attribute_config_service
+    return {
+        "config": attribute_config_service.get_config(db),
+        "defaults": attribute_config_service.defaults(),
+        "logs": attribute_config_service.list_logs(db, limit=20),
+    }
+
+
+@admin_router.put("/forecast/attributes")
+def update_attribute_config(payload: dict, db: Session = Depends(get_db)):
+    """保存属性配置；下次推断立即生效，历史推断记录不变。"""
+    from app.services import attribute_config_service
+    try:
+        cfg = attribute_config_service.update_config(
+            db, payload, changed_by=payload.get("updated_by") or "admin"
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {
+        "config": cfg,
+        "defaults": attribute_config_service.defaults(),
+        "logs": attribute_config_service.list_logs(db, limit=20),
+    }
+
+
+@admin_router.post("/forecast/attributes/preview")
+def preview_attribute_config(payload: dict, db: Session = Depends(get_db)):
+    """按当前或表单中的配置试算一段属性原文，不写库。"""
+    from app.services import attribute_config_service
+    from app.services.talisman_forecast import attributes
+    raw = str(payload.get("raw") or "").strip()
+    if not raw:
+        raise HTTPException(400, "请输入属性原文")
+    try:
+        tier = (
+            attribute_config_service.validate_config(payload["config"])
+            if payload.get("config") is not None
+            else attribute_config_service.get_config(db)
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    info = attributes.normalize_attribute(raw, tier=tier)
+    return {
+        **info,
+        "folded": bool(info.get("note")),
+        "level_label": {"top1": "top1", "top2": "top2", "other": "无法识别"}.get(info["level"], info["level"]),
+    }
+
+
 # ===== 小队管理导出 CSV =====
 @admin_router.get("/export/squads-csv")
 def export_squads_csv(db: Session = Depends(get_db)):

@@ -17,6 +17,7 @@ from app.models.season_boss import SeasonBoss
 from app.models.round_outcome import RoundOutcome
 from app.models.talisman_forecast import TalismanForecast, TalismanForecastFeedback
 from app.models.forecast_settings import ForecastSettings, ForecastSettingsLog
+from app.models.attribute_tier_config import AttributeTierConfig, AttributeTierConfigLog
 
 __all__ = [
     "Squad",
@@ -40,4 +41,6 @@ __all__ = [
     "TalismanForecastFeedback",
     "ForecastSettings",
     "ForecastSettingsLog",
+    "AttributeTierConfig",
+    "AttributeTierConfigLog",
 ]

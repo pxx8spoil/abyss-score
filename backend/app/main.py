@@ -73,15 +73,16 @@ def _ensure_schema() -> None:
 
 
 def _init_forecast_settings() -> None:
-    """启动时确保新表存在，并在配置为空时用 constants 默认值初始化。"""
+    """启动时确保新表存在，并在配置为空时用默认值初始化。"""
     import app.models  # noqa: F401  注册所有 ORM 模型
-    from app.services import forecast_settings_service
+    from app.services import attribute_config_service, forecast_settings_service
 
     Base.metadata.create_all(bind=engine)
     _ensure_schema()
     db = SessionLocal()
     try:
         forecast_settings_service.ensure_defaults(db)
+        attribute_config_service.ensure_defaults(db)
     finally:
         db.close()
 

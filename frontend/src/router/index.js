@@ -28,6 +28,8 @@ const routes = [
       { path: 'forecast', name: 'admin_forecast', component: () => import('../views/admin/ForecastCurrent.vue') },
       { path: 'forecast/layers', name: 'admin_forecast_layers', component: () => import('../views/admin/ForecastLayers.vue') },
       { path: 'forecast/settings', name: 'admin_forecast_settings', component: () => import('../views/admin/ForecastSettings.vue') },
+      { path: 'forecast/bosses', name: 'admin_forecast_bosses', component: () => import('../views/admin/ForecastBosses.vue') },
+      { path: 'forecast/attributes', name: 'admin_forecast_attributes', component: () => import('../views/admin/ForecastAttributes.vue') },
     ],
   },
 ]

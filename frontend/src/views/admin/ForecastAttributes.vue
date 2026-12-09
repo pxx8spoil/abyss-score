@@ -1,0 +1,293 @@
+<template>
+  <div>
+    <el-card v-loading="loading">
+      <div class="head">
+        <div>
+          <h2>属性配置</h2>
+          <div class="sub">top1/top2 名单、别名写法、后缀归一与折算阈值；保存后下次推断立即生效。</div>
+        </div>
+        <div class="actions">
+          <el-button :loading="loading" @click="load">重新加载</el-button>
+          <el-button @click="fillDefaults">填入默认值</el-button>
+          <el-button type="primary" :loading="saving" @click="save">保存配置</el-button>
+        </div>
+      </div>
+
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        class="block"
+        title="属性解析顺序"
+      >
+        <div>先按后缀规则去掉「强化 / ·强化 / 强化版」等写法，再查别名得到规范属性；满足阈值的 top2 会折算为 top1。</div>
+      </el-alert>
+
+      <h3>top1 属性</h3>
+      <div class="tier-box">
+        <div v-for="(item, idx) in form.top1" :key="`top1-${idx}`" class="attr-row">
+          <el-input v-model="item.name" placeholder="规范属性名" class="name-input" />
+          <el-input v-model="item.aliases" placeholder="别名/写法，逗号分隔，例如：愈战愈勇, 愈战" class="alias-input" />
+          <el-button link type="danger" :disabled="form.top1.length <= 1" @click="removeAttr('top1', idx)">删除</el-button>
+        </div>
+        <el-button size="small" plain @click="addAttr('top1')">+ 添加 top1 属性</el-button>
+      </div>
+
+      <h3>top2 属性</h3>
+      <div class="tier-box">
+        <div v-for="(item, idx) in form.top2" :key="`top2-${idx}`" class="attr-row">
+          <el-input v-model="item.name" placeholder="规范属性名" class="name-input" />
+          <el-input v-model="item.aliases" placeholder="别名/写法，逗号分隔，例如：雷, 雷系, 雷系强化" class="alias-input" />
+          <el-button link type="danger" :disabled="form.top2.length <= 1" @click="removeAttr('top2', idx)">删除</el-button>
+        </div>
+        <el-button size="small" plain @click="addAttr('top2')">+ 添加 top2 属性</el-button>
+      </div>
+
+      <h3>后缀归一规则</h3>
+      <el-form label-width="160px" class="form">
+        <el-form-item label="后缀列表">
+          <el-input v-model="form.suffix_rules" placeholder="强化, ·强化, 强化版" />
+          <div class="tip">逗号分隔；命中后缀会去掉后再查别名，例如「风系强化」→「风系」。</div>
+        </el-form-item>
+      </el-form>
+
+      <h3>折算阈值</h3>
+      <el-form label-width="160px" class="form">
+        <el-form-item label="top2 折算 top1">
+          <el-select v-model="form.threshold" style="width: 220px">
+            <el-option label="3 个及以上 top2 → top1" :value="3" />
+            <el-option label="2 个及以上 top2 → top1" :value="2" />
+            <el-option label="1 个 top2 → top1" :value="1" />
+          </el-select>
+          <div class="tip">默认 3 个；该阈值与「规则配置」里的 top2 开关保持同步。</div>
+        </el-form-item>
+      </el-form>
+
+      <h3>试算</h3>
+      <el-card shadow="never" class="trial">
+        <div class="trial-body">
+          <el-input
+            v-model="trialRaw"
+            placeholder="例如：雷+水+风 或 风系强化 水系强化"
+            style="max-width: 460px"
+            @keyup.enter="runTrial"
+          />
+          <el-button type="primary" plain :loading="trialing" @click="runTrial">试算</el-button>
+        </div>
+        <div v-if="trialResult" class="trial-result">
+          <div><span class="tip">原文：</span>{{ trialResult.raw }}</div>
+          <div><span class="tip">规范属性：</span><strong>{{ trialResult.canonical }}</strong></div>
+          <div>
+            <span class="tip">等级：</span>
+            <el-tag :type="levelType(trialResult.level)" size="small">{{ trialResult.level }}</el-tag>
+            <span v-if="trialResult.note" class="fold-note">{{ trialResult.note }}</span>
+          </div>
+          <div v-if="trialResult.components?.length">
+            <span class="tip">拆分：</span>
+            <el-tag v-for="c in trialResult.components" :key="c" size="small" effect="plain" class="chip">{{ c }}</el-tag>
+          </div>
+          <div v-if="trialResult.unrecognized?.length" class="unrecognized">
+            无法识别：{{ trialResult.unrecognized.join('、') }}
+          </div>
+        </div>
+      </el-card>
+
+      <h3>最近操作日志</h3>
+      <el-table :data="logs" border size="small" max-height="320">
+        <el-table-column label="时间" width="170">
+          <template #default="{ row }">{{ formatTime(row.changed_at) }}</template>
+        </el-table-column>
+        <el-table-column label="操作人" prop="changed_by" width="110" />
+        <el-table-column label="变更" min-width="320">
+          <template #default="{ row }">
+            <div v-for="(item, idx) in changeLines(row.changes)" :key="idx">{{ item }}</div>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-card>
+  </div>
+</template>
+
+<script setup>
+import { onMounted, reactive, ref } from 'vue'
+import { ElMessage } from 'element-plus'
+import {
+  apiForecastAttributes,
+  apiPreviewForecastAttribute,
+  apiUpdateForecastAttributes,
+} from '../../api'
+import { useIdentityStore } from '../../stores/identity'
+
+const identity = useIdentityStore()
+const loading = ref(false)
+const saving = ref(false)
+const trialing = ref(false)
+const logs = ref([])
+const defaults = ref({})
+const trialRaw = ref('雷+水+风')
+const trialResult = ref(null)
+
+const form = reactive({
+  top1: [],
+  top2: [],
+  suffix_rules: '',
+  threshold: 3,
+})
+
+const LABELS = {
+  top1_names: 'top1 名单',
+  top2_names: 'top2 名单',
+  aliases: '别名',
+  suffix_rules: '后缀规则',
+  top2_to_top1_threshold: '折算阈值',
+}
+
+function splitList(value) {
+  return String(value || '')
+    .split(/[\n,，、;；|]+/)
+    .map((x) => x.trim())
+    .filter(Boolean)
+}
+
+function applyConfig(config) {
+  const aliases = config.aliases || {}
+  form.top1 = (config.top1_names || []).map((name) => ({
+    name,
+    aliases: (aliases[name] || []).join(', '),
+  }))
+  form.top2 = (config.top2_names || []).map((name) => ({
+    name,
+    aliases: (aliases[name] || []).join(', '),
+  }))
+  form.suffix_rules = (config.suffix_rules || []).join(', ')
+  form.threshold = Number(config.top2_to_top1_threshold || 3)
+}
+
+function buildPayload() {
+  const aliases = {}
+  const names = new Set()
+  for (const item of [...form.top1, ...form.top2]) {
+    const name = String(item.name || '').trim()
+    if (!name) throw new Error('属性名不能为空')
+    if (names.has(name)) throw new Error(`属性名重复：${name}`)
+    names.add(name)
+    aliases[name] = splitList(item.aliases)
+  }
+  return {
+    top1_names: form.top1.map((x) => x.name.trim()),
+    top2_names: form.top2.map((x) => x.name.trim()),
+    aliases,
+    suffix_rules: splitList(form.suffix_rules),
+    top2_to_top1_threshold: Number(form.threshold),
+  }
+}
+
+async function load() {
+  loading.value = true
+  try {
+    const payload = await apiForecastAttributes()
+    defaults.value = payload.defaults || {}
+    logs.value = payload.logs || []
+    applyConfig(payload.config || {})
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loading.value = false
+  }
+}
+
+function fillDefaults() {
+  applyConfig(defaults.value)
+  ElMessage.info('已填入默认值，点击保存后生效')
+}
+
+async function save() {
+  let payload
+  try {
+    payload = buildPayload()
+  } catch (e) {
+    ElMessage.error(e.message)
+    return
+  }
+  saving.value = true
+  try {
+    const result = await apiUpdateForecastAttributes({
+      ...payload,
+      updated_by: identity.label || 'admin',
+    })
+    applyConfig(result.config || {})
+    logs.value = result.logs || []
+    ElMessage.success('配置已保存，下次推断生效')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    saving.value = false
+  }
+}
+
+async function runTrial() {
+  if (!trialRaw.value.trim()) return ElMessage.warning('请输入属性原文')
+  let config
+  try {
+    config = buildPayload()
+  } catch (e) {
+    ElMessage.error(e.message)
+    return
+  }
+  trialing.value = true
+  try {
+    trialResult.value = await apiPreviewForecastAttribute({ raw: trialRaw.value.trim(), config })
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    trialing.value = false
+  }
+}
+
+function addAttr(tier) {
+  form[tier].push({ name: '', aliases: '' })
+}
+
+function removeAttr(tier, idx) {
+  if (form[tier].length > 1) form[tier].splice(idx, 1)
+}
+
+function levelType(level) {
+  return { top1: 'success', top2: 'warning', other: 'info' }[level] || 'info'
+}
+
+function formatTime(v) {
+  if (!v) return '—'
+  return String(v).replace('T', ' ').slice(0, 19)
+}
+
+function changeLines(changes) {
+  return Object.entries(changes || {}).map(([key, v]) => {
+    const before = typeof v.before === 'object' ? JSON.stringify(v.before) : v.before
+    const after = typeof v.after === 'object' ? JSON.stringify(v.after) : v.after
+    return `${LABELS[key] || key}: ${before} → ${after}`
+  })
+}
+
+onMounted(load)
+</script>
+
+<style scoped>
+.head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.head h2 { margin: 0; }
+.sub, .tip { color: #909399; font-size: 12px; }
+.actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.block { margin: 12px 0; }
+h3 { margin: 20px 0 10px; font-size: 15px; }
+.tier-box { border: 1px solid #ebeef5; border-radius: 6px; padding: 12px; }
+.attr-row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; flex-wrap: wrap; }
+.name-input { width: 200px; }
+.alias-input { flex: 1; min-width: 260px; }
+.form { max-width: 760px; }
+.trial { background: #fafafa; }
+.trial-body { display: flex; gap: 8px; flex-wrap: wrap; }
+.trial-result { margin-top: 12px; line-height: 1.9; font-size: 13px; }
+.fold-note { margin-left: 8px; color: #e6a23c; font-size: 12px; }
+.chip { margin-right: 6px; }
+.unrecognized { color: #f56c6c; font-size: 12px; }
+</style>

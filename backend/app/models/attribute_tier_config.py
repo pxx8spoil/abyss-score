@@ -1,0 +1,38 @@
+"""属性等级与别名配置。
+
+单行配置表（id=1）：top1/top2 名单、别名、后缀归一规则、top2 折算阈值。
+保存时写变更日志；推断运行时读取，读不到回退 attributes.py 的默认值。
+"""
+from datetime import datetime
+
+from sqlalchemy import DateTime, Integer, JSON, String, func
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.core.database import Base
+
+
+class AttributeTierConfig(Base):
+    __tablename__ = "attribute_tier_config"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, default=1)
+    top1_names: Mapped[list] = mapped_column(JSON, nullable=False)
+    top2_names: Mapped[list] = mapped_column(JSON, nullable=False)
+    # {规范属性名: [别名/写法变体, ...]}
+    aliases: Mapped[dict] = mapped_column(JSON, nullable=False)
+    # ["强化", "·强化", "强化版"]
+    suffix_rules: Mapped[list] = mapped_column(JSON, nullable=False)
+    top2_to_top1_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+
+    updated_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class AttributeTierConfigLog(Base):
+    __tablename__ = "attribute_tier_config_log"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    changed_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    changed_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), index=True)
+    before_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    after_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    changes_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)

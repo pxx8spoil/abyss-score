@@ -127,6 +127,21 @@ export const apiForecastRecords = (params) => http.get('/admin/forecast/records'
 export const apiForecastSettings = () => http.get('/admin/forecast/settings')
 export const apiUpdateForecastSettings = (payload) => http.put('/admin/forecast/settings', payload)
 
+// 赛季 Boss 名单（复用现有接口）
+export const apiSeasonBossFieldSpec = () => http.get('/admin/season-bosses/field-spec')
+export const apiSeasonBosses = (params) => http.get('/admin/season-bosses', { params })
+export const apiCreateSeasonBoss = (payload) => http.post('/admin/season-bosses', payload)
+export const apiUpdateSeasonBoss = (id, payload) => http.put(`/admin/season-bosses/${id}`, payload)
+export const apiDeleteSeasonBoss = (id) => http.delete(`/admin/season-bosses/${id}`)
+export const apiBatchConfirmSeasonBosses = (payload) => http.post('/admin/season-bosses/batch-confirm', payload)
+export const apiSeasonBossMatchPreview = (name, seasonId) =>
+  http.get('/admin/season-bosses/match-preview', { params: { name, season_id: seasonId } })
+
+// 属性等级 / 别名配置
+export const apiForecastAttributes = () => http.get('/admin/forecast/attributes')
+export const apiUpdateForecastAttributes = (payload) => http.put('/admin/forecast/attributes', payload)
+export const apiPreviewForecastAttribute = (payload) => http.post('/admin/forecast/attributes/preview', payload)
+
 // member
 export const apiPublicResults = (roundId) => http.get('/member/results/public', { params: { round_id: roundId } })
 export const apiMemberAbyssTable = (roundId) => http.get('/member/abyss-table', { params: { round_id: roundId } })

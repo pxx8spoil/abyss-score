@@ -10,7 +10,7 @@ from app.models.abyss_round import AbyssRound
 from app.models.round_layer_info import RoundLayerInfo
 from app.models.season import Season
 from app.models.talisman_forecast import TalismanForecast
-from app.services import forecast_settings_service, layer_config_service
+from app.services import attribute_config_service, forecast_settings_service, layer_config_service
 from app.services.talisman_forecast import attributes, boss_matcher, sample_selection
 from app.services.talisman_forecast.constants import (
     DEFAULT_MAX_FAILURES,
@@ -200,7 +200,8 @@ def compute_forecast(
         db.refresh(rnd)
 
     raw_attribute = attribute or rnd.element or rnd.attribute_canonical
-    attr_info = attributes.normalize_attribute(raw_attribute, cfg)
+    tier_config = attribute_config_service.get_config(db)
+    attr_info = attributes.normalize_attribute(raw_attribute, cfg, tier=tier_config)
     canonical = attr_info["canonical"]
     level = attr_info["level"]
     attribute_recognized = bool(attr_info["recognized"])

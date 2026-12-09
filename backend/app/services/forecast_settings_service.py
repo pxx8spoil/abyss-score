@@ -182,6 +182,9 @@ def update_settings(db: Session, payload: dict, changed_by: str = "admin") -> di
         ))
         db.commit()
         db.refresh(row)
+        # 三个 top2 开关与属性配置的单一阈值保持一致
+        from app.services import attribute_config_service
+        attribute_config_service.sync_threshold_from_forecast_settings(db)
     return _row_dict(row)
 
 

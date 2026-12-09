@@ -87,6 +87,8 @@ const menuGroups = [
       { path: '/admin/forecast', icon: 'Calendar', label: '本周推断', adminOnly: true },
       { path: '/admin/forecast/layers', icon: 'List', label: '逐层方案', adminOnly: true },
       { path: '/admin/forecast/settings', icon: 'Setting', label: '规则配置', adminOnly: true },
+      { path: '/admin/forecast/bosses', icon: 'Avatar', label: '赛季 Boss 名单', adminOnly: true },
+      { path: '/admin/forecast/attributes', icon: 'PriceTag', label: '属性配置', adminOnly: true },
     ],
   },
 ]
