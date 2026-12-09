@@ -6,6 +6,12 @@
           <h2>本周推断</h2>
           <div class="sub" v-if="round">
             {{ round.season_code }} · {{ round.week_key }} · {{ round.round_date }}
+            <el-tag :type="round.is_current_week ? 'success' : 'danger'" size="small" style="margin-left: 6px">
+              {{ round.is_current_week ? '本周' : '非本周' }}
+            </el-tag>
+            <span v-if="!round.is_current_week && round.expected_date" class="warn-text">
+              · 本周应为 {{ round.expected_date }}
+            </span>
             <span v-if="lastRun"> · 上次运行：{{ lastRun }}</span>
           </div>
         </div>
@@ -20,7 +26,8 @@
           style="max-width: 320px"
           @input="schedulePreview"
         />
-        <el-checkbox v-model="saveAttribute">同时更新本周属性</el-checkbox>
+        <el-checkbox v-model="saveAttribute" :disabled="roundEnded">同时更新本周属性</el-checkbox>
+        <span v-if="roundEnded" class="tip">该轮已结束，属性只读</span>
         <el-button type="primary" :loading="running" :disabled="locked || previewOverflow" @click="runForecast">推断</el-button>
         <span v-if="locked && lock" class="tip">锁定至 {{ formatTime(lock.unlock_at) }} 解锁</span>
       </div>
@@ -50,6 +57,27 @@
         </span>
         <span v-if="preview.overflow" class="warn-text">{{ preview.overflow_message }}，无法提交</span>
       </div>
+
+      <el-alert
+        v-if="round && round.is_current_week === false"
+        type="error"
+        :closable="false"
+        show-icon
+        class="block"
+        :title="`当前定位的不是本周场次（本周应为 ${round.expected_date}）`"
+        :description="round.fallback_reason || '数据缺失时已回退到最近一轮，请核对后再操作。'"
+      />
+
+      <el-alert
+        v-if="roundEnded"
+        type="info"
+        :closable="false"
+        show-icon
+        class="block"
+        title="该轮已结束，属性只读"
+      >
+        <div>已有真实战报数据或已过解锁时间，后端会拒绝回写属性。</div>
+      </el-alert>
 
       <el-alert
         v-if="forecastUnrecognized.length"
@@ -209,7 +237,12 @@
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { apiForecastCurrent, apiForecastRun, apiPreviewForecastAttribute } from '../../api'
+import {
+  apiEnsureCurrentForecastRound,
+  apiForecastCurrent,
+  apiForecastRun,
+  apiPreviewForecastAttribute,
+} from '../../api'
 import { useSeasonStore } from '../../stores/season'
 import { useIdentityStore } from '../../stores/identity'
 
@@ -234,6 +267,7 @@ const attributeDirty = computed(() => attributeInput.value.trim() !== savedAttri
 
 const lastRun = computed(() => formatTime(forecast.value?.last_run_at))
 const locked = computed(() => !!data.value?.locked)
+const roundEnded = computed(() => !!round.value?.ended)
 const lock = computed(() => data.value?.lock || null)
 const lockMessage = computed(() => lock.value?.message || '本周已结束，等待真实数据比对')
 const recomputed = computed(() => !!data.value?.recomputed)
@@ -314,19 +348,42 @@ const metrics = computed(() => {
   ]
 })
 
-async function load() {
+let loadSeq = 0
+
+async function load(rid = roundId.value) {
+  const seq = ++loadSeq
   loading.value = true
   try {
-    // roundId 未就绪时交给后端取当前赛季最近一轮
-    data.value = await apiForecastCurrent(roundId.value || undefined)
+    const payload = await apiForecastCurrent(rid || undefined)
+    if (seq !== loadSeq) return
+    data.value = payload
     attributeInput.value = savedAttribute.value
     preview.value = null
     if (attributeInput.value) schedulePreview()
   } catch (e) {
-    ElMessage.error(e.message)
+    if (seq === loadSeq) ElMessage.error(e.message)
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
+}
+
+async function init() {
+  let ensuredId = roundId.value
+  try {
+    const ensured = await apiEnsureCurrentForecastRound(identity.label || 'admin')
+    if (ensured?.created) ElMessage.info(ensured.message || '已自动开始本周轮次')
+    const rid = ensured?.round?.round_id
+    if (rid) {
+      ensuredId = rid
+      if (rid !== roundId.value) {
+        season.setRound(rid)
+        return // 由 roundId 的 watch 触发加载
+      }
+    }
+  } catch (e) {
+    ElMessage.warning(`本周轮次检查失败：${e.message}`)
+  }
+  await load(ensuredId)
 }
 
 function schedulePreview() {
@@ -361,6 +418,26 @@ async function runForecast() {
     ElMessage.error(preview.value.overflow_message || '属性数量超出上限 3 个')
     return
   }
+  if (saveAttribute.value) {
+    if (roundEnded.value) {
+      ElMessage.error('该轮已结束，不能修改属性')
+      return
+    }
+    if (!roundId.value) {
+      ElMessage.error('未定位到当前轮次，无法回写属性')
+      return
+    }
+    const r = round.value || {}
+    try {
+      await ElMessageBox.confirm(
+        `将把 ${r.season_code || ''} ${r.week_key || ''} ${r.round_date || ''} 的属性从「${savedAttribute.value || '空'}」改成「${raw}」，确定？`,
+        '确认更新本轮属性',
+        { type: 'warning', confirmButtonText: '确认更新', cancelButtonText: '取消' },
+      )
+    } catch {
+      return
+    }
+  }
   running.value = true
   try {
     data.value = await apiForecastRun(roundId.value || undefined, identity.label || 'admin', {
@@ -370,6 +447,9 @@ async function runForecast() {
     const unrecognized = data.value?.unrecognized || []
     if (unrecognized.length) {
       ElMessage.warning(`部分属性未识别，将按 other 处理：${unrecognized.join('、')}`)
+    } else if (data.value?.attribute_saved) {
+      const old = data.value?.attribute_old?.element || '空'
+      ElMessage.success(`已重新推断，本轮属性已从「${old}」更新为「${raw}」`)
     } else {
       ElMessage.success('已按本周属性重新推断')
     }
@@ -386,7 +466,10 @@ function handleBeforeUnload(e) {
   e.returnValue = ''
 }
 
-onMounted(() => window.addEventListener('beforeunload', handleBeforeUnload))
+onMounted(() => {
+  window.addEventListener('beforeunload', handleBeforeUnload)
+  init()
+})
 onUnmounted(() => {
   window.removeEventListener('beforeunload', handleBeforeUnload)
   clearTimeout(previewTimer)
@@ -429,7 +512,9 @@ function confidenceType(v) {
   return { high: 'success', medium: 'warning', low: 'info' }[v] || 'info'
 }
 
-watch(roundId, load, { immediate: true })
+watch(roundId, (id) => {
+  if (id) load(id)
+})
 </script>
 
 <style scoped>

@@ -18,6 +18,7 @@ from app.models.round_outcome import RoundOutcome
 from app.models.talisman_forecast import TalismanForecast, TalismanForecastFeedback
 from app.models.forecast_settings import ForecastSettings, ForecastSettingsLog
 from app.models.attribute_tier_config import AttributeTierConfig, AttributeTierConfigLog
+from app.models.round_attribute_log import RoundAttributeLog
 
 __all__ = [
     "Squad",
@@ -44,4 +45,5 @@ __all__ = [
     "ForecastSettingsLog",
     "AttributeTierConfig",
     "AttributeTierConfigLog",
+    "RoundAttributeLog",
 ]

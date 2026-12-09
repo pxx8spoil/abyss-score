@@ -10,6 +10,12 @@
           </div>
         </div>
         <div class="actions">
+          <AutoSaveStatus
+            :status="auto.status.value"
+            :error="auto.error.value"
+            :saved-at="auto.savedAt.value"
+            @retry="auto.flush()"
+          />
           <el-button type="primary" @click="openCreate">新增 Boss</el-button>
           <el-button :disabled="!selectedIds.length" @click="batchConfirm">批量确认</el-button>
           <el-button :disabled="!selectedIds.length" @click="batchDisable">批量停用</el-button>
@@ -113,9 +119,17 @@
                   <el-table-column label="ID" prop="id" width="60" />
                   <el-table-column label="规范名" prop="canonical_name" min-width="120" />
                   <el-table-column label="归属" prop="alias_of" width="110" />
-                  <el-table-column label="状态" width="90">
+                  <el-table-column label="状态" width="120">
                     <template #default="{ row: r }">
-                      <el-tag :type="statusType(r.status)" size="small">{{ r.status }}</el-tag>
+                      <el-select
+                        v-model="r.status"
+                        size="small"
+                        @change="saveInline({ source_rows: [r], season_id: row.season_id }, { status: r.status })"
+                      >
+                        <el-option label="draft" value="draft" />
+                        <el-option label="confirmed" value="confirmed" />
+                        <el-option label="disabled" value="disabled" />
+                      </el-select>
                     </template>
                   </el-table-column>
                   <el-table-column label="别名" min-width="160">
@@ -126,6 +140,16 @@
                   </el-table-column>
                   <el-table-column label="高消耗" width="80" align="center">
                     <template #default="{ row: r }">{{ r.is_high_cost ? '是' : '否' }}</template>
+                  </el-table-column>
+                  <el-table-column label="备注（失焦保存）" min-width="160">
+                    <template #default="{ row: r }">
+                      <el-input
+                        v-model="r.note"
+                        size="small"
+                        placeholder="失焦即保存"
+                        @blur="saveInline({ source_rows: [r], season_id: row.season_id }, { note: r.note })"
+                      />
+                    </template>
                   </el-table-column>
                   <el-table-column label="操作" width="110" align="center">
                     <template #default="{ row: r }">
@@ -171,13 +195,26 @@
             <span v-else class="muted">否</span>
           </template>
         </el-table-column>
-        <el-table-column label="状态" width="100" align="center">
+        <el-table-column label="状态" width="130" align="center">
           <template #default="{ row }">
-            <el-tag :type="statusType(row.status)" size="small">{{ row.status }}</el-tag>
+            <el-select v-model="row.status" size="small" @change="saveInline(row, { status: row.status })">
+              <el-option label="draft" value="draft" />
+              <el-option label="confirmed" value="confirmed" />
+              <el-option label="disabled" value="disabled" />
+            </el-select>
           </template>
         </el-table-column>
         <el-table-column label="来源" min-width="170" prop="source" show-overflow-tooltip />
-        <el-table-column label="备注" min-width="130" prop="note" show-overflow-tooltip />
+        <el-table-column label="备注（失焦保存）" min-width="180">
+          <template #default="{ row }">
+            <el-input
+              v-model="row.note"
+              size="small"
+              placeholder="失焦即保存"
+              @blur="saveInline(row, { note: row.note })"
+            />
+          </template>
+        </el-table-column>
         <el-table-column label="操作" width="120" fixed="right" align="center">
           <template #default="{ row }">
             <el-button link type="primary" @click="openEdit(row)">编辑</el-button>
@@ -260,7 +297,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   apiBatchConfirmSeasonBosses,
@@ -274,6 +311,8 @@ import {
   apiUpdateSeasonBoss,
 } from '../../api'
 import { useIdentityStore } from '../../stores/identity'
+import AutoSaveStatus from '../../components/AutoSaveStatus.vue'
+import { useAutoSave } from '../../composables/useAutoSave'
 
 const identity = useIdentityStore()
 const loading = ref(false)
@@ -415,6 +454,49 @@ function splitAliases(value) {
     .split(/[\n,，;；|]+/)
     .map((x) => x.trim())
     .filter(Boolean)
+}
+
+let pendingJobs = []
+let retryJobs = []
+
+const auto = useAutoSave(async () => {
+  const jobs = retryJobs.length ? retryJobs : pendingJobs.splice(0)
+  retryJobs = []
+  try {
+    for (const job of jobs) await applyInline(job)
+  } catch (e) {
+    retryJobs = jobs
+    throw e
+  }
+  await loadBosses()
+})
+
+function buildInlinePayload(source, group, patch) {
+  return {
+    season_id: source.season_id ?? group.season_id,
+    canonical_name: source.canonical_name,
+    aliases: source.aliases || [],
+    status: source.status,
+    alias_of: source.alias_of || null,
+    is_high_cost: !!source.is_high_cost,
+    high_cost_status: source.high_cost_status || 'draft',
+    is_active: source.is_active !== false,
+    note: source.note ?? null,
+    confirmed_by: identity.label || 'admin',
+    ...patch,
+  }
+}
+
+async function applyInline({ group, patch }) {
+  const sources = (group.source_rows && group.source_rows.length) ? group.source_rows : [group]
+  for (const source of sources) {
+    await apiUpdateSeasonBoss(source.id, buildInlinePayload(source, group, patch))
+  }
+}
+
+function saveInline(group, patch) {
+  pendingJobs.push({ group, patch })
+  auto.flush()
 }
 
 async function saveForm() {
@@ -594,6 +676,7 @@ onMounted(async () => {
     ElMessage.error(e.message)
   }
 })
+onBeforeUnmount(() => auto.reset())
 </script>
 
 <style scoped>

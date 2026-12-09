@@ -679,6 +679,16 @@ def get_forecast_current(round_id: int | None = None, db: Session = Depends(get_
         raise HTTPException(400, str(e))
 
 
+@admin_router.post("/forecast/rounds/ensure-current")
+def ensure_current_forecast_round(created_by: str | None = None, db: Session = Depends(get_db)):
+    """幂等确保本周五那一场存在；只新建当周轮次，不改历史轮次。"""
+    from app.services.talisman_forecast import service as forecast_service
+    try:
+        return forecast_service.ensure_current_week_round(db, created_by=created_by)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 @admin_router.get("/forecast/current/layers")
 def get_forecast_current_layers(round_id: int | None = None, db: Session = Depends(get_db)):
     """当前周次的逐层方案明细（含预算余量）。"""

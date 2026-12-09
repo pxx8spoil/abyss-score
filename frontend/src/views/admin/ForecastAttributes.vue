@@ -7,6 +7,12 @@
           <div class="sub">top1/top2 名单、别名写法、后缀归一、分值分档与同等级放宽；保存后下次推断立即生效。</div>
         </div>
         <div class="actions">
+          <AutoSaveStatus
+            :status="auto.status.value"
+            :error="auto.error.value"
+            :saved-at="auto.savedAt.value"
+            @retry="auto.flush()"
+          />
           <el-button :loading="loading" @click="load">重新加载</el-button>
           <el-button @click="fillDefaults">填入默认值</el-button>
           <el-button type="primary" :loading="saving" @click="save">保存配置</el-button>
@@ -99,15 +105,15 @@
       <h3>等级方案</h3>
       <el-form label-width="160px" class="form">
         <el-form-item label="等级方案">
-          <el-select v-model="form.level_scheme" style="width: 260px">
+          <el-select v-model="form.level_scheme" style="width: 260px" @change="auto.flush()">
             <el-option label="旧方案（三档：top1 / top2 / other）" value="legacy" />
             <el-option label="分值制（SS+ / SS / S / A / B / C / D）" value="multi_tier" />
           </el-select>
           <div class="tip">旧方案仅有三档；分值制按 top1 / top2 数量加权求和，任意组件组合都能落档；游戏最多 3 个属性，分值上限 7。</div>
         </el-form-item>
         <el-form-item label="top2 折算 top1">
-          <el-switch v-model="form.fold_top2_enabled" active-text="启用" inactive-text="关闭" />
-          <el-select v-model="form.threshold" style="width: 220px; margin-left: 12px" :disabled="!form.fold_top2_enabled">
+          <el-switch v-model="form.fold_top2_enabled" active-text="启用" inactive-text="关闭" @change="auto.flush()" />
+          <el-select v-model="form.threshold" style="width: 220px; margin-left: 12px" :disabled="!form.fold_top2_enabled" @change="auto.flush()">
             <el-option label="3 个及以上 top2 → top1" :value="3" />
             <el-option label="2 个及以上 top2 → top1" :value="2" />
             <el-option label="1 个 top2 → top1" :value="1" />
@@ -126,7 +132,7 @@
           <div class="tip">窗口内样本仍不足时按 rank 继续逐档放宽，并把放宽档数写入推断结果与警告。</div>
         </el-form-item>
         <el-form-item label="样本池窗口">
-          <el-select v-model="form.level_window_default" style="width: 260px">
+          <el-select v-model="form.level_window_default" style="width: 260px" @change="auto.flush()">
             <el-option label="0：严格同档" :value="0" />
             <el-option label="1：上下各一档（默认）" :value="1" />
             <el-option label="2：上下各两档" :value="2" />
@@ -231,7 +237,7 @@
 </template>
 
 <script setup>
-import { onMounted, reactive, ref } from 'vue'
+import { nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   apiForecastAttributes,
@@ -239,6 +245,8 @@ import {
   apiUpdateForecastAttributes,
 } from '../../api'
 import { useIdentityStore } from '../../stores/identity'
+import AutoSaveStatus from '../../components/AutoSaveStatus.vue'
+import { useAutoSave } from '../../composables/useAutoSave'
 
 const identity = useIdentityStore()
 const loading = ref(false)
@@ -285,7 +293,10 @@ function splitList(value) {
     .filter(Boolean)
 }
 
+const hydrating = ref(false)
+
 function applyConfig(config) {
+  hydrating.value = true
   const aliases = config.aliases || {}
   form.top1 = (config.top1_names || []).map((name) => ({
     name,
@@ -312,7 +323,25 @@ function applyConfig(config) {
     score_max: Number(rule.score_max ?? 999),
     fallback: !!rule.fallback,
   }))
+  nextTick(() => {
+    hydrating.value = false
+  })
 }
+
+const auto = useAutoSave(async () => {
+  const payload = buildPayload()
+  const result = await apiUpdateForecastAttributes({
+    ...payload,
+    updated_by: identity.label || 'admin',
+  })
+  // 自动保存不回填表单，避免覆盖用户正在输入的内容
+  logs.value = result.logs || []
+}, { delay: 600, snapshot: () => JSON.stringify(form) })
+
+watch(form, () => {
+  if (hydrating.value) return
+  auto.schedule()
+}, { deep: true })
 
 function buildPayload() {
   const aliases = {}
@@ -374,28 +403,24 @@ async function load() {
 
 function fillDefaults() {
   applyConfig(defaults.value)
-  ElMessage.info('已填入默认值，点击保存后生效')
+  ElMessage.info('已填入默认值，将自动保存')
 }
 
 async function save() {
-  let payload
   try {
-    payload = buildPayload()
+    buildPayload()
   } catch (e) {
     ElMessage.error(e.message)
     return
   }
   saving.value = true
   try {
-    const result = await apiUpdateForecastAttributes({
-      ...payload,
-      updated_by: identity.label || 'admin',
-    })
-    applyConfig(result.config || {})
-    logs.value = result.logs || []
-    ElMessage.success('配置已保存，下次推断生效')
-  } catch (e) {
-    ElMessage.error(e.message)
+    await auto.flush()
+    if (auto.status.value === 'error') {
+      ElMessage.error(auto.error.value)
+    } else {
+      ElMessage.success('配置已保存，下次推断生效')
+    }
   } finally {
     saving.value = false
   }
@@ -496,6 +521,7 @@ function changeLines(changes) {
 }
 
 onMounted(load)
+onBeforeUnmount(() => auto.reset())
 </script>
 
 <style scoped>

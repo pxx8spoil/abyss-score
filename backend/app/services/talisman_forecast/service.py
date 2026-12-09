@@ -6,7 +6,9 @@ from datetime import date, datetime, time as dt_time, timedelta
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
+from app.models.abyss_result import AbyssResult
 from app.models.abyss_round import AbyssRound
+from app.models.round_attribute_log import RoundAttributeLog
 from app.models.round_layer_info import RoundLayerInfo
 from app.models.season import Season
 from app.models.talisman_forecast import TalismanForecast
@@ -667,13 +669,128 @@ def forecast_lock_status(
     }
 
 
+def current_week_friday(now: datetime | None = None) -> date:
+    """当前自然周的周五；周三/周五/周六/周日都稳定落在同一周，不会跳到下一周。"""
+    today = (now or datetime.now()).date()
+    return today - timedelta(days=today.weekday()) + timedelta(days=4)
+
+
+def _season_for_current_week(db: Session) -> Season | None:
+    active = (
+        db.query(Season)
+        .filter(Season.is_active == True)  # noqa: E712
+        .order_by(Season.id.desc())
+        .first()
+    )
+    if active is not None:
+        return active
+    latest_round = (
+        db.query(AbyssRound)
+        .order_by(AbyssRound.round_date.desc(), AbyssRound.id.desc())
+        .first()
+    )
+    if latest_round is not None:
+        return db.get(Season, latest_round.season_id)
+    return db.query(Season).order_by(Season.id.desc()).first()
+
+
+def find_current_week_round(
+    db: Session, now: datetime | None = None
+) -> tuple[AbyssRound | None, date]:
+    """按 round_date == 本周五 定位轮次；找不到返回 (None, 本周五)。"""
+    friday = current_week_friday(now)
+    season = _season_for_current_week(db)
+    if season is None:
+        return None, friday
+    rnd = (
+        db.query(AbyssRound)
+        .filter(
+            AbyssRound.season_id == season.id,
+            AbyssRound.round_date == friday,
+        )
+        .order_by(AbyssRound.id.desc())
+        .first()
+    )
+    return rnd, friday
+
+
+def ensure_current_week_round(db: Session, created_by: str | None = None) -> dict:
+    """幂等确保本周五轮次存在；只允许新建，不修改任何历史轮次。"""
+    friday = current_week_friday()
+    season = _season_for_current_week(db)
+    if season is None:
+        raise ValueError("没有任何赛季，无法创建本周轮次")
+    rnd, _ = find_current_week_round(db)
+    if rnd is not None:
+        return {
+            "round": _round_info(db, rnd),
+            "created": False,
+            "expected_date": str(friday),
+            "is_current_week": True,
+            "message": None,
+        }
+    iso = friday.isocalendar()
+    week_key = f"{season.season_code}-W{iso.week:02d}"
+    existing = (
+        db.query(AbyssRound)
+        .filter(AbyssRound.season_id == season.id, AbyssRound.week_key == week_key)
+        .first()
+    )
+    if existing is not None:
+        if existing.round_date == friday:
+            return {
+                "round": _round_info(db, existing),
+                "created": False,
+                "expected_date": str(friday),
+                "is_current_week": True,
+                "message": None,
+            }
+        raise ValueError(
+            f"本周次 {week_key} 已存在但日期为 {existing.round_date}（不是本周五 {friday}），"
+            "请人工核对后再操作"
+        )
+    rnd = AbyssRound(
+        season_id=season.id,
+        round_date=friday,
+        week_key=week_key,
+        title=f"自动创建-{week_key}",
+    )
+    db.add(rnd)
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        rnd, _ = find_current_week_round(db)
+        if rnd is None:
+            raise
+        return {
+            "round": _round_info(db, rnd),
+            "created": False,
+            "expected_date": str(friday),
+            "is_current_week": True,
+            "message": None,
+        }
+    db.refresh(rnd)
+    return {
+        "round": _round_info(db, rnd),
+        "created": True,
+        "expected_date": str(friday),
+        "is_current_week": True,
+        "message": f"已自动开始本周轮次（{week_key} · {friday}）",
+        "created_by": created_by,
+    }
+
+
 def resolve_current_round(db: Session, round_id: int | None = None) -> AbyssRound:
-    """指定轮次优先；否则取活跃赛季最近一轮，再退化到全库最近一轮。"""
+    """指定轮次优先；否则优先本周五那场，缺失时回退活跃赛季最近一轮。"""
     if round_id:
         rnd = db.get(AbyssRound, int(round_id))
         if rnd is None:
             raise ValueError(f"轮次 {round_id} 不存在")
         return rnd
+    week_round, _ = find_current_week_round(db)
+    if week_round is not None:
+        return week_round
     active = db.query(Season).filter(Season.is_active == True).first()  # noqa: E712
     q = db.query(AbyssRound)
     if active is not None:
@@ -688,6 +805,66 @@ def resolve_current_round(db: Session, round_id: int | None = None) -> AbyssRoun
     if rnd is None:
         raise ValueError("没有任何轮次，无法推断")
     return rnd
+
+
+def resolve_current_round_detail(db: Session, round_id: int | None = None) -> dict:
+    """返回轮次与“是否本周五”定位信息，用于页面显式提示。"""
+    friday = current_week_friday()
+    rnd = resolve_current_round(db, round_id)
+    is_current = _as_date(rnd.round_date) == friday
+    reason = None
+    if not is_current:
+        if round_id:
+            reason = f"指定轮次不是本周五（{friday}）那一场"
+        else:
+            reason = f"未找到本周五（{friday}）的轮次，已回退到最近一轮"
+    return {
+        "round": rnd,
+        "is_current_week": is_current,
+        "expected_date": str(friday),
+        "fallback_reason": reason,
+    }
+
+
+def round_end_status(
+    db: Session,
+    rnd: AbyssRound,
+    cfg: dict | None = None,
+    now: datetime | None = None,
+) -> dict:
+    """轮次是否已结束：已有真实结果，或已过该轮解锁时间（周日 5 点）。"""
+    cfg = cfg or forecast_settings_service.get_settings(db)
+    now = now or datetime.now()
+    lock = forecast_lock_status(db, rnd, cfg, now=now)
+    if lock.get("unlock_at"):
+        unlock_at = datetime.fromisoformat(lock["unlock_at"])
+    else:
+        round_date = _as_date(rnd.round_date)
+        monday = round_date - timedelta(days=round_date.weekday())
+        unlock_at = datetime.combine(
+            monday + timedelta(days=int(cfg.get("lock_end_weekday", 6))),
+            dt_time(int(cfg.get("lock_end_hour", 5)), int(cfg.get("lock_end_minute", 0))),
+        )
+    has_results = (
+        db.query(AbyssResult).filter(AbyssResult.round_id == rnd.id).count() > 0
+    )
+    has_layer_info = (
+        db.query(RoundLayerInfo).filter(RoundLayerInfo.round_id == rnd.id).count() > 0
+    )
+    past_unlock = unlock_at is not None and now >= unlock_at
+    ended = bool(has_results or has_layer_info or past_unlock)
+    if has_results or has_layer_info:
+        reason = "该轮已有真实战报数据，不能修改属性"
+    elif past_unlock:
+        reason = f"该轮已于 {unlock_at.strftime('%Y-%m-%d %H:%M')} 结束，不能修改属性"
+    else:
+        reason = None
+    return {
+        "ended": ended,
+        "reason": reason,
+        "unlock_at": lock.get("unlock_at"),
+        "has_results": bool(has_results or has_layer_info),
+    }
 
 
 def latest_forecast_row(db: Session, round_id: int) -> TalismanForecast | None:
@@ -820,7 +997,15 @@ def get_current_forecast(db: Session, round_id: int | None = None) -> dict:
     缺少当日配置快照的旧记录按当前规则临时重算展示，不写库、不新增记录，
     因此锁定期内也能看到内容。
     """
-    rnd = resolve_current_round(db, round_id)
+    detail = resolve_current_round_detail(db, round_id)
+    rnd = detail["round"]
+    round_info = {
+        **_round_info(db, rnd),
+        "is_current_week": detail["is_current_week"],
+        "expected_date": detail["expected_date"],
+        "fallback_reason": detail["fallback_reason"],
+        "ended": round_end_status(db, rnd)["ended"],
+    }
     cfg = forecast_settings_service.get_settings(db)
     lock = forecast_lock_status(db, rnd, cfg)
     row = latest_forecast_row(db, rnd.id)
@@ -831,7 +1016,7 @@ def get_current_forecast(db: Session, round_id: int | None = None) -> dict:
                 db, rnd.id, persist=False, settings_override=cfg, trigger="auto"
             )
             return {
-                "round": _round_info(db, rnd),
+                "round": round_info,
                 "generated": False,
                 "locked": lock["locked"],
                 "lock": lock,
@@ -841,7 +1026,7 @@ def get_current_forecast(db: Session, round_id: int | None = None) -> dict:
                 "source_record_id": row.id,
             }
         return {
-            "round": _round_info(db, rnd),
+            "round": round_info,
             "generated": False,
             "locked": lock["locked"],
             "lock": lock,
@@ -852,7 +1037,7 @@ def get_current_forecast(db: Session, round_id: int | None = None) -> dict:
         }
     if lock["locked"]:
         return {
-            "round": _round_info(db, rnd),
+            "round": round_info,
             "generated": False,
             "locked": True,
             "lock": lock,
@@ -863,7 +1048,7 @@ def get_current_forecast(db: Session, round_id: int | None = None) -> dict:
         }
     result = compute_forecast(db, rnd.id, persist=True, settings_override=cfg, trigger="auto")
     return {
-        "round": _round_info(db, rnd),
+        "round": round_info,
         "generated": True,
         "locked": False,
         "lock": lock,
@@ -920,6 +1105,18 @@ def run_forecast(
         )
         if info.get("overflow"):
             raise ValueError(info.get("overflow_message") or "属性数量超出上限 3 个")
+    if attribute and save_attribute:
+        if round_id is None:
+            raise ValueError("回写属性必须指定当前轮次 round_id")
+        end = round_end_status(db, rnd, cfg)
+        if end["ended"]:
+            raise ValueError(end["reason"] or "该轮已结束，不能修改属性")
+    old_attribute = {
+        "element": rnd.element,
+        "attribute_canonical": rnd.attribute_canonical,
+        "attribute_level": rnd.attribute_level,
+        "attribute_note": rnd.attribute_note,
+    }
     result = compute_forecast(
         db,
         rnd.id,
@@ -930,18 +1127,38 @@ def run_forecast(
         created_by=created_by,
     )
     attribute_saved = False
+    attribute_old = None
     if attribute and save_attribute:
         rnd.element = attribute
         rnd.attribute_canonical = result.get("attribute_norm")
         rnd.attribute_level = result.get("attribute_level")
         rnd.attribute_note = result.get("attribute_note")
+        db.add(RoundAttributeLog(
+            round_id=rnd.id,
+            old_element=old_attribute["element"],
+            new_element=attribute,
+            old_canonical=old_attribute["attribute_canonical"],
+            new_canonical=rnd.attribute_canonical,
+            old_level=old_attribute["attribute_level"],
+            new_level=rnd.attribute_level,
+            changed_by=created_by or "admin",
+        ))
         db.commit()
         db.refresh(rnd)
         attribute_saved = True
+        attribute_old = old_attribute
     result["attribute_saved"] = attribute_saved
+    result["attribute_old"] = attribute_old
     result["lock"] = lock
+    detail = resolve_current_round_detail(db, rnd.id)
     return {
-        "round": _round_info(db, rnd),
+        "round": {
+            **_round_info(db, rnd),
+            "is_current_week": detail["is_current_week"],
+            "expected_date": detail["expected_date"],
+            "fallback_reason": detail["fallback_reason"],
+            "ended": round_end_status(db, rnd, cfg)["ended"],
+        },
         "generated": True,
         "locked": False,
         "lock": lock,
@@ -949,6 +1166,7 @@ def run_forecast(
         "unrecognized": result.get("attribute_unrecognized") or [],
         "attribute_overflow": result.get("attribute_overflow"),
         "attribute_saved": attribute_saved,
+        "attribute_old": attribute_old,
         "recomputed": False,
         "recomputed_note": None,
         "source_record_id": result.get("forecast_id"),

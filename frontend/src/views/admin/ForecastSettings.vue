@@ -10,6 +10,12 @@
           </div>
         </div>
         <div class="actions">
+          <AutoSaveStatus
+            :status="auto.status.value"
+            :error="auto.error.value"
+            :saved-at="auto.savedAt.value"
+            @retry="auto.flush()"
+          />
           <el-button :loading="loading" @click="load">重新加载</el-button>
           <el-button @click="fillDefaults">填入默认值</el-button>
           <el-button type="primary" :loading="saving" @click="save">保存配置</el-button>
@@ -43,13 +49,13 @@
       <h3>推断口径</h3>
       <el-form label-width="180px" class="form">
         <el-form-item label="最高层上限">
-          <el-radio-group v-model="form.max_forecast_layer">
+          <el-radio-group v-model="form.max_forecast_layer" @change="auto.flush()">
             <el-radio v-for="l in maxLayerOptions" :key="l" :value="l">{{ l }}</el-radio>
           </el-radio-group>
           <span class="tip">本周最多规划到该层（默认 {{ defaults.max_forecast_layer }}）</span>
         </el-form-item>
         <el-form-item label="高消耗模式">
-          <el-select v-model="form.high_cost_mode" style="width: 220px">
+          <el-select v-model="form.high_cost_mode" style="width: 220px" @change="auto.flush()">
             <el-option label="prefer_talisman（优先补符保持 1 次）" value="prefer_talisman" />
             <el-option label="prefer_attempts（优先改次数）" value="prefer_attempts" />
           </el-select>
@@ -64,15 +70,15 @@
       <h3>属性 top2 折算 top1</h3>
       <el-form label-width="180px" class="form">
         <el-form-item label="3 个及以上 top2 折算 top1">
-          <el-switch v-model="form.top2_three_to_top1" />
+          <el-switch v-model="form.top2_three_to_top1" @change="auto.flush()" />
           <span class="tip">现有规则，默认开启</span>
         </el-form-item>
         <el-form-item label="2 个及以上 top2 折算 top1">
-          <el-switch v-model="form.top2_two_to_top1" />
+          <el-switch v-model="form.top2_two_to_top1" @change="auto.flush()" />
           <span class="tip">开启后 2 个 top2 即按 top1 处理（默认关闭）</span>
         </el-form-item>
         <el-form-item label="1 个 top2 折算 top1">
-          <el-switch v-model="form.top2_one_to_top1" />
+          <el-switch v-model="form.top2_one_to_top1" @change="auto.flush()" />
           <span class="tip">开启后任意 top2 即按 top1 处理（默认关闭）</span>
         </el-form-item>
       </el-form>
@@ -90,11 +96,11 @@
       </el-alert>
       <el-form label-width="180px" class="form">
         <el-form-item label="启用锁定期">
-          <el-switch v-model="form.lock_enabled" active-text="开启" inactive-text="关闭" />
+          <el-switch v-model="form.lock_enabled" active-text="开启" inactive-text="关闭" @change="auto.flush()" />
           <span class="tip">保存后立即生效；关闭后任何时间都可以重新推断</span>
         </el-form-item>
         <el-form-item label="锁定开始 - 星期">
-          <el-select v-model="form.lock_weekday" style="width: 160px" :disabled="!form.lock_enabled">
+          <el-select v-model="form.lock_weekday" style="width: 160px" :disabled="!form.lock_enabled" @change="auto.flush()">
             <el-option v-for="(w, i) in weekdays" :key="i" :label="w" :value="i" />
           </el-select>
           <span class="tip">默认周五（0=周一）</span>
@@ -105,7 +111,7 @@
           <span class="tip">默认 21:00</span>
         </el-form-item>
         <el-form-item label="锁定结束 - 星期">
-          <el-select v-model="form.lock_end_weekday" style="width: 160px" :disabled="!form.lock_enabled">
+          <el-select v-model="form.lock_end_weekday" style="width: 160px" :disabled="!form.lock_enabled" @change="auto.flush()">
             <el-option v-for="(w, i) in weekdays" :key="i" :label="w" :value="i" />
           </el-select>
           <span class="tip">默认周日（0=周一）</span>
@@ -120,7 +126,7 @@
       <h3>模型解释扩展（预留）</h3>
       <el-form label-width="180px" class="form">
         <el-form-item label="启用大模型解释">
-          <el-switch v-model="form.llm_enabled" />
+          <el-switch v-model="form.llm_enabled" @change="auto.flush()" />
           <span class="tip">默认关闭；当前只有规则解释器，不会调用外部模型</span>
         </el-form-item>
       </el-form>
@@ -145,10 +151,12 @@
 </template>
 
 <script setup>
-import { computed, reactive, ref, onMounted } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { apiForecastSettings, apiUpdateForecastSettings } from '../../api'
 import { useIdentityStore } from '../../stores/identity'
+import AutoSaveStatus from '../../components/AutoSaveStatus.vue'
+import { useAutoSave } from '../../composables/useAutoSave'
 
 const identity = useIdentityStore()
 const loading = ref(false)
@@ -231,15 +239,44 @@ const LABELS = {
   llm_enabled: '启用大模型解释',
 }
 
-function applySettings(payload) {
+const hydrating = ref(false)
+
+function applyMeta(payload) {
   settings.value = payload.settings || {}
   defaults.value = payload.defaults || {}
   logs.value = payload.logs || []
   lockStatus.value = payload.lock_status || null
+}
+
+function applySettings(payload) {
+  applyMeta(payload)
+  hydrating.value = true
   Object.keys(defaults.value).forEach((key) => {
     form[key] = settings.value[key]
   })
+  nextTick(() => {
+    hydrating.value = false
+  })
 }
+
+function lockWindowInvalid() {
+  const startKey = Number(form.lock_weekday) * 10000 + Number(form.lock_hour) * 100 + Number(form.lock_minute)
+  const endKey = Number(form.lock_end_weekday) * 10000 + Number(form.lock_end_hour) * 100 + Number(form.lock_end_minute)
+  return endKey <= startKey
+}
+
+const auto = useAutoSave(async () => {
+  if (lockWindowInvalid()) {
+    throw new Error('锁定期结束时间必须晚于开始时间（同一周内）')
+  }
+  const payload = { ...form, updated_by: identity.label || 'admin' }
+  applyMeta(await apiUpdateForecastSettings(payload))
+}, { delay: 600, snapshot: () => JSON.stringify(form) })
+
+watch(form, () => {
+  if (hydrating.value) return
+  auto.schedule()
+}, { deep: true })
 
 async function load() {
   loading.value = true
@@ -256,23 +293,22 @@ function fillDefaults() {
   Object.keys(defaults.value).forEach((key) => {
     form[key] = defaults.value[key]
   })
-  ElMessage.info('已填入默认值，点击保存后生效')
+  ElMessage.info('已填入默认值，将自动保存')
 }
 
 async function save() {
-  const startKey = Number(form.lock_weekday) * 10000 + Number(form.lock_hour) * 100 + Number(form.lock_minute)
-  const endKey = Number(form.lock_end_weekday) * 10000 + Number(form.lock_end_hour) * 100 + Number(form.lock_end_minute)
-  if (endKey <= startKey) {
+  if (lockWindowInvalid()) {
     ElMessage.error('锁定期结束时间必须晚于开始时间（同一周内）')
     return
   }
   saving.value = true
   try {
-    const payload = { ...form, updated_by: identity.label || 'admin' }
-    applySettings(await apiUpdateForecastSettings(payload))
-    ElMessage.success('配置已保存，下次推断生效')
-  } catch (e) {
-    ElMessage.error(e.message)
+    await auto.flush()
+    if (auto.status.value === 'error') {
+      ElMessage.error(auto.error.value)
+    } else {
+      ElMessage.success('配置已保存，下次推断生效')
+    }
   } finally {
     saving.value = false
   }
@@ -288,6 +324,7 @@ function formatTime(v) {
 }
 
 onMounted(load)
+onBeforeUnmount(() => auto.reset())
 </script>
 
 <style scoped>
