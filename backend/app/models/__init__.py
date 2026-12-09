@@ -13,7 +13,7 @@ from app.models.round_layer_config import RoundLayerConfig
 from app.models.squad_roster_snapshot import SquadRosterSnapshot
 from app.models.season_strength_delta import SeasonStrengthDelta, SeasonStrengthDeltaLog
 from app.models.high_cost_boss import HighCostBoss
-from app.models.season_boss import SeasonBoss
+from app.models.season_boss import SeasonBoss, SeasonBossMergeLog
 from app.models.round_outcome import RoundOutcome
 from app.models.talisman_forecast import TalismanForecast, TalismanForecastFeedback
 from app.models.forecast_settings import ForecastSettings, ForecastSettingsLog
@@ -36,6 +36,7 @@ __all__ = [
     "SeasonStrengthDeltaLog",
     "HighCostBoss",
     "SeasonBoss",
+    "SeasonBossMergeLog",
     "RoundOutcome",
     "TalismanForecast",
     "TalismanForecastFeedback",

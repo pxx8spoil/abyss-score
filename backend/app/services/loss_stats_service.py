@@ -163,7 +163,15 @@ def save_round_info(db: Session, round_id: int, element: str | None, layers: lis
         except (TypeError, ValueError):
             info.remaining_hp = 0
     db.commit()
-    return {"round_id": round_id, "saved": len(layers)}
+    from app.services.talisman_forecast.boss_matcher import apply_boss_matches
+
+    match = apply_boss_matches(db, round_id)
+    return {
+        "round_id": round_id,
+        "saved": len(layers),
+        "matched": match["matched"],
+        "unknown": match["rows"] - match["matched"],
+    }
 
 
 # ===== 全局层配置（每层 Boss 血量 + 伤害比例） =====

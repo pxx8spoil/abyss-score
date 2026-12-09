@@ -64,7 +64,19 @@
               size="small"
               placeholder="Boss名称"
               @update:model-value="(v) => { row.boss_name = v; onBossInput(row) }"
+              @blur="onBossBlur(row)"
             />
+            <div v-if="!row.__isSummary && (row.boss_name || '').trim()" class="boss-hint">
+              <span v-if="row.__checking" class="muted">校验中…</span>
+              <template v-else-if="row.__match">
+                <el-tag v-if="row.__match.canonical" type="success" size="small">匹配：{{ row.__match.canonical }}</el-tag>
+                <el-tag v-else-if="row.__addedDraft === row.boss_name.trim()" type="info" size="small">已加入草稿，待确认</el-tag>
+                <template v-else>
+                  <el-tag type="warning" size="small">未识别</el-tag>
+                  <el-button link type="primary" size="small" @click="promptAddBoss(row)">加入草稿</el-button>
+                </template>
+              </template>
+            </div>
           </template>
         </el-table-column>
         <el-table-column label="次数" prop="times" width="110" align="center">
@@ -162,12 +174,13 @@
 
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   apiSeasons, apiRounds,
   apiLossStatsMatrix, apiLossStatsLayerInfo, apiSaveLossStatsRoundInfo,
   apiExportLossStatsCsvUrl, apiExportLossStatsImageUrl,
   apiLayerConfigs, apiSaveLayerConfigs, apiRecomputeRound,
+  apiCreateSeasonBoss, apiSeasonBossMatchPreview,
 } from '../../api'
 
 const seasons = ref([])
@@ -256,19 +269,86 @@ function onBossInput(row) {
   const hasBoss = !!(row.boss_name && row.boss_name.trim())
   if (hasBoss) { if (!row.times) row.times = 1 } else { row.times = 0 }
   recalcAvgHp(row)
+  row.__match = null
+  row.__addedDraft = null
+  if (row.__timer) clearTimeout(row.__timer)
+  const name = (row.boss_name || '').trim()
+  if (!name || !seasonId.value) { row.__checking = false; return }
+  row.__checking = true
+  row.__timer = setTimeout(() => checkBoss(row, name), 350)
+}
+
+async function checkBoss(row, name) {
+  try {
+    const result = await apiSeasonBossMatchPreview(name, seasonId.value)
+    if ((row.boss_name || '').trim() === name) row.__match = result
+  } catch {
+    if ((row.boss_name || '').trim() === name) row.__match = null
+  } finally {
+    if ((row.boss_name || '').trim() === name) row.__checking = false
+  }
+}
+
+function onBossBlur(row) {
+  const name = (row.boss_name || '').trim()
+  if (!name) return
+  // 已经在草稿里或已匹配到规范名，不再弹窗
+  if (row.__match?.canonical) return
+  const drafts = row.__match?.draft_candidates || []
+  if (drafts.some((d) => (typeof d === 'string' ? d : d.canonical) === name)) return
+  if (row.__askedName === name) return
+  promptAddBoss(row)
+}
+
+async function promptAddBoss(row) {
+  const name = (row.boss_name || '').trim()
+  if (!name) return
+  if (!seasonId.value) return ElMessage.warning('请先选择赛季')
+  const drafts = row.__match?.draft_candidates || []
+  if (drafts.some((d) => (typeof d === 'string' ? d : d.canonical) === name)) {
+    ElMessage.info('该 Boss 已在草稿名单中，请到名单页确认')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `「${name}」不在 Boss 名单中，是否加入？`,
+      '加入 Boss 草稿',
+      { type: 'warning', confirmButtonText: '加入草稿', cancelButtonText: '不加入' },
+    )
+  } catch {
+    row.__askedName = name
+    return
+  }
+  try {
+    const rnd = rounds.value.find((r) => r.id === roundId.value)
+    const note = `手工添加；来源 ${currentSeasonCode.value} ${rnd?.week_key || ''} L${row.layer}`
+    await apiCreateSeasonBoss({
+      season_id: seasonId.value,
+      canonical_name: name,
+      aliases: [name],
+      status: 'draft',
+      high_cost_status: 'draft',
+      note: note.slice(0, 255),
+    })
+    row.__addedDraft = name
+    row.__askedName = name
+    ElMessage.success('已加入草稿，需在名单页确认后参与匹配')
+  } catch (e) {
+    ElMessage.error(e.message)
+  }
 }
 
 async function saveRoundInfo() {
   saving.value = true
   try {
-    await apiSaveLossStatsRoundInfo({
+    const result = await apiSaveLossStatsRoundInfo({
       round_id: roundId.value,
       element: element.value,
       layers: layerRows.value
         .filter(r => !r.__isSummary)
         .map(r => ({ layer: r.layer, boss_name: r.boss_name, times: r.times, remaining_hp: r.remaining_hp })),
     })
-    ElMessage.success('已保存')
+    ElMessage.success(`已保存，重新匹配 ${result.matched ?? 0} 条，未识别 ${result.unknown ?? 0} 条`)
   } catch (e) { ElMessage.error(e.message) }
   finally { saving.value = false }
 }
@@ -363,4 +443,6 @@ onMounted(loadSeasons)
 :deep(td.sum-cell .cell), :deep(td.sum-label .cell) { font-weight: bold; color: #303133; }
 :deep(td.sum-cell-red .cell) { font-weight: bold; color: #e64343; }
 :deep(tr.sum-row:hover > td.el-table__cell) { background: #ffe0e0 !important; }
+.boss-hint { display: flex; align-items: center; gap: 6px; margin-top: 3px; flex-wrap: wrap; }
+.muted { color: #909399; font-size: 12px; }
 </style>

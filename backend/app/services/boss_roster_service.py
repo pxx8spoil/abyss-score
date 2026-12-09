@@ -14,8 +14,9 @@ from sqlalchemy.orm import Session
 from app.models.abyss_round import AbyssRound
 from app.models.round_layer_info import RoundLayerInfo
 from app.models.season import Season
-from app.models.season_boss import SeasonBoss
+from app.models.season_boss import SeasonBoss, SeasonBossMergeLog
 from app.services.talisman_forecast.boss_matcher import (
+    apply_boss_matches,
     canonical_season_boss_name,
     match_name,
     normalize_name,
@@ -150,6 +151,336 @@ def list_bosses(
     return out
 
 
+def _roster_name_lookup(db: Session, season_id: int) -> tuple[dict[str, str], dict[str, str]]:
+    """返回 (规范名归一映射, 别名归一映射)，用于把出现记录归到规范名。"""
+    rows = db.query(SeasonBoss).filter(SeasonBoss.season_id == season_id).all()
+    canonical: dict[str, str] = {}
+    aliases: dict[str, str] = {}
+    for row in rows:
+        if row.alias_of is None:
+            key = normalize_name(row.canonical_name)
+            if key:
+                canonical[key] = row.canonical_name
+    for row in rows:
+        effective = row.alias_of or row.canonical_name
+        names: list[str] = []
+        if row.alias_of:
+            names.append(row.canonical_name)
+        names.extend(_as_aliases(row.aliases_json))
+        for name in names:
+            key = normalize_name(name)
+            if key:
+                aliases.setdefault(key, effective)
+    return canonical, aliases
+
+
+def _occurrence_records(db: Session, season_id: int | None = None) -> list[dict]:
+    """逐条出现记录：赛季-周次-层-原始写法-匹配类型。"""
+    q = (
+        db.query(RoundLayerInfo, AbyssRound, Season)
+        .join(AbyssRound, AbyssRound.id == RoundLayerInfo.round_id)
+        .join(Season, Season.id == AbyssRound.season_id)
+    )
+    if season_id is not None:
+        q = q.filter(AbyssRound.season_id == season_id)
+    rows = q.order_by(AbyssRound.round_date.asc(), RoundLayerInfo.layer.asc()).all()
+    lookups: dict[int, tuple[dict[str, str], dict[str, str]]] = {}
+    out: list[dict] = []
+    for info, rnd, season in rows:
+        raw = (info.boss_name or "").strip()
+        if not raw:
+            continue
+        if season.id not in lookups:
+            lookups[season.id] = _roster_name_lookup(db, season.id)
+        canonical_map, alias_map = lookups[season.id]
+        raw_norm = normalize_name(raw)
+        stripped = canonical_season_boss_name(raw)
+        stripped_norm = normalize_name(stripped)
+        canonical = None
+        match_type = "unmatched"
+        if raw_norm in canonical_map:
+            canonical, match_type = canonical_map[raw_norm], "canonical"
+        elif raw_norm in alias_map:
+            canonical, match_type = alias_map[raw_norm], "alias"
+        elif stripped_norm in canonical_map:
+            canonical, match_type = canonical_map[stripped_norm], "canonical_stripped"
+        elif stripped_norm in alias_map:
+            canonical, match_type = alias_map[stripped_norm], "alias_stripped"
+        else:
+            canonical = stripped or raw
+        out.append({
+            "id": info.id,
+            "round_id": rnd.id,
+            "season_id": season.id,
+            "season_code": season.season_code,
+            "week_key": rnd.week_key,
+            "layer": int(info.layer),
+            "raw_name": raw,
+            "canonical": canonical,
+            "match_type": match_type,
+        })
+    return out
+
+
+def _occurrence_summary(records: list[dict]) -> list[dict]:
+    grouped: dict[tuple[str, str], dict[str, set]] = defaultdict(lambda: {"layers": set(), "raw_names": set()})
+    for item in records:
+        key = (item["season_code"], item["week_key"])
+        grouped[key]["layers"].add(item["layer"])
+        grouped[key]["raw_names"].add(item["raw_name"])
+    return [
+        {
+            "season_code": season_code,
+            "week_key": week_key,
+            "layers": sorted(value["layers"]),
+            "raw_names": sorted(value["raw_names"]),
+        }
+        for (season_code, week_key), value in sorted(grouped.items())
+    ]
+
+
+def list_bosses_grouped(
+    db: Session,
+    season_id: int | None = None,
+    status: str | None = None,
+    keyword: str | None = None,
+) -> dict:
+    """按规范名归并的列表：别名行折叠进主行，并附带逐条出现记录。"""
+    q = db.query(SeasonBoss, Season).join(Season, Season.id == SeasonBoss.season_id)
+    if season_id is not None:
+        q = q.filter(SeasonBoss.season_id == season_id)
+    rows = q.order_by(SeasonBoss.season_id.asc(), SeasonBoss.canonical_name.asc()).all()
+
+    grouped: dict[tuple[int, str], list[tuple[SeasonBoss, Season]]] = defaultdict(list)
+    for row, season in rows:
+        canonical = row.alias_of or row.canonical_name
+        grouped[(row.season_id, canonical)].append((row, season))
+
+    occurrences = _occurrence_records(db)
+    by_canonical: dict[str, list[dict]] = defaultdict(list)
+    for item in occurrences:
+        by_canonical[normalize_name(item["canonical"])].append(item)
+
+    kw = normalize_name(keyword or "")
+    status_filter = _status(status, "draft") if status else None
+    out: list[dict] = []
+    for (sid, canonical), members in grouped.items():
+        members.sort(key=lambda x: (x[0].alias_of is not None, x[0].id))
+        primary = members[0][0]
+        season_code = members[0][1].season_code
+        aliases: list[str] = []
+        for row, _season in members:
+            if row.canonical_name != canonical:
+                aliases.append(row.canonical_name)
+            aliases.extend(_as_aliases(row.aliases_json))
+        aliases = sorted({a for a in aliases if a and a != canonical})
+        occ = by_canonical.get(normalize_name(canonical), [])
+        summary = _occurrence_summary(occ)
+        if kw and kw not in normalize_name(canonical) and not any(kw in normalize_name(a) for a in aliases):
+            continue
+        if status_filter and primary.status != status_filter:
+            continue
+        source = "; ".join(
+            f"{o['season_code']} {o['week_key']} L" + ",".join(str(x) for x in o["layers"])
+            for o in summary
+        )
+        out.append({
+            "id": primary.id,
+            "keep_id": primary.id,
+            "row_ids": [row.id for row, _season in members],
+            "season_id": sid,
+            "season_code": season_code,
+            "canonical_name": canonical,
+            "aliases": aliases,
+            "status": primary.status,
+            "alias_of": primary.alias_of,
+            "is_high_cost": bool(primary.is_high_cost or any(r.is_high_cost for r, _s in members)),
+            "high_cost_status": primary.high_cost_status,
+            "confirmed_by": primary.confirmed_by,
+            "confirmed_at": str(primary.confirmed_at) if primary.confirmed_at else None,
+            "is_active": bool(primary.is_active),
+            "note": primary.note,
+            "occurrences": occ,
+            "occurrence_summary": summary,
+            "source": ("来源：" + source) if source else None,
+            "source_rows": [
+                {
+                    "id": row.id,
+                    "canonical_name": row.canonical_name,
+                    "alias_of": row.alias_of,
+                    "status": row.status,
+                    "aliases": _as_aliases(row.aliases_json),
+                    "is_high_cost": bool(row.is_high_cost),
+                    "high_cost_status": row.high_cost_status,
+                    "is_active": bool(row.is_active),
+                    "note": row.note,
+                }
+                for row, _season in members
+            ],
+            "duplicate": False,
+            "duplicate_reasons": [],
+        })
+
+    # 重复检测：同名规范名、别名冲突、别名与其它规范名重名
+    canonical_to_group: dict[str, str] = {}
+    for group in out:
+        canonical_to_group[normalize_name(group["canonical_name"])] = group["canonical_name"]
+    alias_owners: dict[str, set[str]] = defaultdict(set)
+    for group in out:
+        for alias in group["aliases"]:
+            alias_owners[normalize_name(alias)].add(group["canonical_name"])
+
+    duplicates: list[dict] = []
+    for group in out:
+        reasons: list[str] = []
+        same_name_rows = [r for r in group["source_rows"] if r["canonical_name"] == group["canonical_name"]]
+        if len(same_name_rows) > 1:
+            reasons.append(f"存在 {len(same_name_rows)} 条同名规范名记录")
+            duplicates.append({
+                "type": "same_canonical",
+                "name": group["canonical_name"],
+                "season_code": group["season_code"],
+                "row_ids": [r["id"] for r in same_name_rows],
+            })
+        for alias in group["aliases"]:
+            key = normalize_name(alias)
+            owners = alias_owners.get(key, set())
+            if len(owners) > 1:
+                reasons.append(f"别名「{alias}」同时归属：{'、'.join(sorted(owners))}")
+                duplicates.append({
+                    "type": "alias_conflict",
+                    "name": alias,
+                    "season_code": group["season_code"],
+                    "canonicals": sorted(owners),
+                })
+            other = canonical_to_group.get(key)
+            if other and other != group["canonical_name"]:
+                reasons.append(f"别名「{alias}」与其它规范名重复")
+        group["duplicate"] = bool(reasons)
+        group["duplicate_reasons"] = sorted(set(reasons))
+
+    stats = {
+        "confirmed": sum(1 for g in out if g["status"] == "confirmed"),
+        "draft": sum(1 for g in out if g["status"] == "draft"),
+        "disabled": sum(1 for g in out if g["status"] == "disabled"),
+        "total": len(out),
+    }
+    return {
+        "rows": out,
+        "duplicates": duplicates,
+        "stats": stats,
+        "unmatched_occurrences": sum(1 for x in occurrences if x["match_type"] == "unmatched"),
+    }
+
+
+def rematch_season(db: Session, season_id: int) -> dict:
+    """重新匹配某赛季所有轮的 Boss 历史记录。"""
+    rounds = db.query(AbyssRound).filter(AbyssRound.season_id == int(season_id)).all()
+    rows = matched = 0
+    for rnd in rounds:
+        result = apply_boss_matches(db, rnd.id)
+        rows += result["rows"]
+        matched += result["matched"]
+    return {
+        "season_id": int(season_id),
+        "rounds": len(rounds),
+        "rows": rows,
+        "matched": matched,
+        "unknown": rows - matched,
+    }
+
+
+def rematch_all(db: Session) -> dict:
+    season_ids = [
+        row[0]
+        for row in db.query(AbyssRound.season_id).distinct().order_by(AbyssRound.season_id.asc()).all()
+    ]
+    by_season = [rematch_season(db, sid) for sid in season_ids]
+    return {
+        "seasons": len(by_season),
+        "rounds": sum(x["rounds"] for x in by_season),
+        "rows": sum(x["rows"] for x in by_season),
+        "matched": sum(x["matched"] for x in by_season),
+        "unknown": sum(x["unknown"] for x in by_season),
+        "by_season": by_season,
+    }
+
+
+def merge_bosses(
+    db: Session,
+    keep_id: int,
+    merge_ids: list[int],
+    changed_by: str = "admin",
+) -> dict:
+    """把重复行并入保留行：别名/高消耗合并，被合并行标 disabled 并留日志。"""
+    keep = db.get(SeasonBoss, int(keep_id))
+    if keep is None:
+        raise ValueError("保留的 Boss 记录不存在")
+    if keep.alias_of:
+        raise ValueError("请选择规范名行作为保留行，不能保留别名行")
+    ids = [int(x) for x in (merge_ids or []) if int(x) != keep.id]
+    if not ids:
+        raise ValueError("请选择要合并的记录")
+    rows = db.query(SeasonBoss).filter(SeasonBoss.id.in_(ids)).all()
+    if len(rows) != len(set(ids)):
+        raise ValueError("部分被合并记录不存在")
+    if any(row.season_id != keep.season_id for row in rows):
+        raise ValueError("只能合并同一赛季的 Boss 记录")
+
+    aliases = set(_as_aliases(keep.aliases_json))
+    before = {
+        "keep_id": keep.id,
+        "canonical_name": keep.canonical_name,
+        "aliases": sorted(aliases),
+        "is_high_cost": bool(keep.is_high_cost),
+        "merged_ids": sorted(ids),
+    }
+    for row in rows:
+        if row.canonical_name != keep.canonical_name:
+            aliases.add(row.canonical_name)
+        aliases.update(_as_aliases(row.aliases_json))
+        # 被合并行的别名子行转挂到保留行
+        db.query(SeasonBoss).filter(
+            SeasonBoss.season_id == keep.season_id,
+            SeasonBoss.alias_of == row.canonical_name,
+        ).update({SeasonBoss.alias_of: keep.canonical_name})
+        row.status = "disabled"
+        row.is_active = False
+        row.alias_of = keep.canonical_name
+        row.note = ((row.note or "") + f"；已合并到 {keep.canonical_name}").strip("；")
+        if row.is_high_cost:
+            keep.is_high_cost = True
+            if row.high_cost_status == "confirmed":
+                keep.high_cost_status = "confirmed"
+
+    keep.aliases_json = sorted(a for a in aliases if a and a != keep.canonical_name)
+    db.add(SeasonBossMergeLog(
+        season_id=keep.season_id,
+        keep_id=keep.id,
+        merged_ids=sorted(ids),
+        changed_by=(changed_by or "admin")[:64],
+        before_json=before,
+        after_json={
+            "keep_id": keep.id,
+            "canonical_name": keep.canonical_name,
+            "aliases": keep.aliases_json,
+            "is_high_cost": bool(keep.is_high_cost),
+            "status": keep.status,
+        },
+    ))
+    db.commit()
+    db.refresh(keep)
+    rematch = rematch_season(db, keep.season_id)
+    return {
+        "keep_id": keep.id,
+        "canonical_name": keep.canonical_name,
+        "merged_ids": sorted(ids),
+        "aliases": keep.aliases_json,
+        "is_high_cost": bool(keep.is_high_cost),
+        "rematch": rematch,
+    }
+
+
 def _check_alias_of(db: Session, season_id: int, canonical: str, alias_of: str | None) -> None:
     if not alias_of:
         return
@@ -212,7 +543,12 @@ def create_boss(db: Session, payload: dict) -> dict:
     return _serialize(row, db.get(Season, season_id).season_code, _occurrence_index(db).get(canonical, []))
 
 
-def update_boss(db: Session, boss_id: int, payload: dict) -> dict:
+def update_boss(
+    db: Session,
+    boss_id: int,
+    payload: dict,
+    rematch: bool = True,
+) -> dict:
     row = db.get(SeasonBoss, boss_id)
     if row is None:
         raise ValueError("Boss 记录不存在")
@@ -241,6 +577,12 @@ def update_boss(db: Session, boss_id: int, payload: dict) -> dict:
 
     if "aliases" in payload:
         row.aliases_json = _as_aliases(payload.get("aliases"))
+    if row.canonical_name != old_canonical:
+        # 改名时自动把旧规范名保留为别名，避免历史记录失配
+        aliases = set(_as_aliases(row.aliases_json))
+        aliases.add(old_canonical)
+        aliases.discard(row.canonical_name)
+        row.aliases_json = sorted(aliases)
     if "alias_of" in payload:
         alias_of = (payload.get("alias_of") or "").strip() or None
         _check_alias_of(db, row.season_id, row.canonical_name, alias_of)
@@ -266,7 +608,16 @@ def update_boss(db: Session, boss_id: int, payload: dict) -> dict:
     db.commit()
     db.refresh(row)
     season = db.get(Season, row.season_id)
-    return _serialize(row, season.season_code if season else None, _occurrence_index(db).get(row.canonical_name, []))
+    rematch_result = None
+    if rematch and any(k in payload for k in ("canonical_name", "aliases", "status", "alias_of", "is_active")):
+        rematch_result = rematch_season(db, row.season_id)
+    result = _serialize(
+        row,
+        season.season_code if season else None,
+        _occurrence_index(db).get(row.canonical_name, []),
+    )
+    result["rematch"] = rematch_result
+    return result
 
 
 def delete_boss(db: Session, boss_id: int) -> dict:
@@ -300,12 +651,24 @@ def batch_confirm(db: Session, ids: list[int] | None, season_id: int | None,
         raise ValueError("需要 ids 或 season_id")
     rows = q.all()
     now = datetime.now()
+    season_ids = set()
     for row in rows:
         row.status = "confirmed"
         row.confirmed_by = confirmed_by or "admin"
         row.confirmed_at = now
+        season_ids.add(row.season_id)
     db.commit()
-    return {"confirmed": len(rows), "ids": [r.id for r in rows]}
+    rematch = [rematch_season(db, sid) for sid in sorted(season_ids)]
+    return {
+        "confirmed": len(rows),
+        "ids": [r.id for r in rows],
+        "rematch": {
+            "seasons": len(rematch),
+            "rows": sum(x["rows"] for x in rematch),
+            "matched": sum(x["matched"] for x in rematch),
+            "unknown": sum(x["unknown"] for x in rematch),
+        },
+    }
 
 
 def import_bosses(db: Session, season_id: int, rows: list[dict],
@@ -336,7 +699,7 @@ def import_bosses(db: Session, season_id: int, rows: list[dict],
                     "status": item.get("status") or status,
                     "confirmed_by": item.get("confirmed_by"),
                     "note": item.get("note"),
-                })
+                }, rematch=False)
                 updated.append(canonical)
             except ValueError as exc:
                 skipped.append({"canonical_name": canonical, "reason": str(exc)})
@@ -356,7 +719,10 @@ def import_bosses(db: Session, season_id: int, rows: list[dict],
             created.append(canonical)
         except ValueError as exc:
             skipped.append({"canonical_name": canonical, "reason": str(exc)})
-    return {"created": created, "updated": updated, "skipped": skipped}
+    rematch = None
+    if created or updated:
+        rematch = rematch_season(db, int(season_id))
+    return {"created": created, "updated": updated, "skipped": skipped, "rematch": rematch}
 
 
 def preview_match(db: Session, raw_name: str, season_id: int) -> dict:

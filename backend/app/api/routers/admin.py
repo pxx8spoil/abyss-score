@@ -112,10 +112,48 @@ def preview_season_boss_match(
     return boss_roster_service.preview_match(db, name, season_id)
 
 
+@admin_router.get("/season-bosses/grouped")
+def list_season_bosses_grouped(
+    season_id: int | None = None,
+    status: str | None = None,
+    keyword: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """按规范名归并的名单：别名折叠、出现记录聚合、重复检测。"""
+    return boss_roster_service.list_bosses_grouped(
+        db, season_id=season_id, status=status, keyword=keyword
+    )
+
+
+@admin_router.post("/season-bosses/merge")
+def merge_season_bosses(payload: dict, db: Session = Depends(get_db)):
+    """合并重复记录。payload: {keep_id, merge_ids:[...], changed_by}"""
+    try:
+        return boss_roster_service.merge_bosses(
+            db,
+            keep_id=int(payload["keep_id"]),
+            merge_ids=payload.get("merge_ids") or [],
+            changed_by=payload.get("changed_by") or "admin",
+        )
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e))
+
+
+@admin_router.post("/season-bosses/rematch")
+def rematch_season_bosses(payload: dict | None = None, db: Session = Depends(get_db)):
+    """重新匹配历史 Boss 记录；payload 传 season_id 只跑该赛季，否则全量。"""
+    season_id = (payload or {}).get("season_id")
+    if season_id:
+        return boss_roster_service.rematch_season(db, int(season_id))
+    return boss_roster_service.rematch_all(db)
+
+
 @admin_router.put("/season-bosses/{boss_id}")
 def update_season_boss(boss_id: int, payload: dict, db: Session = Depends(get_db)):
+    payload = dict(payload)
+    should_rematch = payload.pop("rematch", True)
     try:
-        return boss_roster_service.update_boss(db, boss_id, payload)
+        return boss_roster_service.update_boss(db, boss_id, payload, rematch=bool(should_rematch))
     except ValueError as e:
         raise HTTPException(400, str(e))
 

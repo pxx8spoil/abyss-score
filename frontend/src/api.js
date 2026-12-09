@@ -130,6 +130,9 @@ export const apiUpdateForecastSettings = (payload) => http.put('/admin/forecast/
 // 赛季 Boss 名单（复用现有接口）
 export const apiSeasonBossFieldSpec = () => http.get('/admin/season-bosses/field-spec')
 export const apiSeasonBosses = (params) => http.get('/admin/season-bosses', { params })
+export const apiSeasonBossesGrouped = (params) => http.get('/admin/season-bosses/grouped', { params })
+export const apiMergeSeasonBosses = (payload) => http.post('/admin/season-bosses/merge', payload)
+export const apiRematchSeasonBosses = (payload) => http.post('/admin/season-bosses/rematch', payload)
 export const apiCreateSeasonBoss = (payload) => http.post('/admin/season-bosses', payload)
 export const apiUpdateSeasonBoss = (id, payload) => http.put(`/admin/season-bosses/${id}`, payload)
 export const apiDeleteSeasonBoss = (id) => http.delete(`/admin/season-bosses/${id}`)

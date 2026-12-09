@@ -291,7 +291,25 @@ def match_name(db: Session, raw_name: str | None, season_id: int | None) -> dict
         }
 
     best = None
-    for cand in _load_candidates(db, season_id):
+    candidates = _load_candidates(db, season_id)
+    # 精确规范名优先于任何别名，避免“无心”这类独立 Boss 被别名抢走
+    exact = [
+        c for c in candidates
+        if normalize_name(c["canonical"]) in {raw_norm, raw_canonical}
+    ]
+    if exact:
+        chosen = max(exact, key=lambda c: len(c["canonical"]))
+        drafts = _draft_candidates(db, season_id, raw_norm, raw_canonical)
+        note = f"匹配 {chosen['canonical']}（{chosen['type']}）"
+        return {
+            "canonical": chosen["canonical"],
+            "match_type": chosen["type"],
+            "score": 1.0,
+            "note": note,
+            "draft_candidates": drafts,
+        }
+
+    for cand in candidates:
         score = 0.0
         for name in cand["names"]:
             name_norm = normalize_name(name)
