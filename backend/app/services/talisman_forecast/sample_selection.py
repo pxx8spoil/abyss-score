@@ -105,39 +105,57 @@ class _Context:
             self.level_relax_steps,
             self.same_level_sample_count,
             self.level_sample_count,
+            self.level_window_width,
+            self.level_window_default,
+            self.level_window_extended,
         ) = self._resolve_level_window()
 
-    def _resolve_level_window(self) -> tuple[set[str] | None, int, int, int]:
-        """按目标等级全库样本量确定放宽档数，再用于整周所有层。
+    def _levels_within(self, target_rank: int, width: int) -> set[str]:
+        return {
+            name for name, rank in self.level_ranks.items()
+            if abs(rank - target_rank) <= width
+        }
 
-        返回 (允许的等级集合, 放宽档数, 同等级样本数, 放宽后样本数)。
+    def _window_count(self, window: set[str]) -> int:
+        return sum(1 for s in self.eligible if s.get("attribute_level") in window)
+
+    def _resolve_level_window(self) -> tuple[set[str] | None, int, int, int, int, int, bool]:
+        """确定样本池等级窗口，再用于整周所有层。
+
+        分值制默认纳入目标档 ±level_window_default 档；若池内样本仍少于
+        min_samples_per_tier，再按 rank 逐档继续放宽（第二层）。
+        legacy 只有 top1/top2/other，窗口恒为 0（严格同档）。
+
+        返回 (允许的等级集合, 额外放宽档数, 同档样本数, 池内样本数,
+              实际窗口宽度, 默认窗口宽度, 是否发生额外放宽)。
         """
         if not self.level:
-            return None, 0, 0, 0
+            return None, 0, 0, 0, 0, 0, False
         same_count = sum(
             1 for s in self.eligible if s.get("attribute_level") == self.level
         )
         scheme = str(self.tier_config.get("level_scheme") or "legacy")
-        if (scheme != "multi_tier" or self.min_samples <= 0
-                or same_count >= self.min_samples):
-            return {self.level}, 0, same_count, same_count
+        if scheme != "multi_tier":
+            return {self.level}, 0, same_count, same_count, 0, 0, False
         target_rank = self.level_ranks.get(self.level)
         if target_rank is None:
-            return {self.level}, 0, same_count, same_count
-        max_steps = max(abs(rank - target_rank) for rank in self.level_ranks.values())
-        window = {self.level}
-        count = same_count
+            return {self.level}, 0, same_count, same_count, 0, 0, False
+
+        default_width = max(0, int(self.tier_config.get("level_window_default") or 0))
+        window = self._levels_within(target_rank, default_width)
+        count = self._window_count(window)
+        width = default_width
         steps = 0
-        for k in range(1, max_steps + 1):
-            window = {
-                name for name, rank in self.level_ranks.items()
-                if abs(rank - target_rank) <= k
-            }
-            count = sum(1 for s in self.eligible if s.get("attribute_level") in window)
-            steps = k
-            if count >= self.min_samples:
-                break
-        return window, steps, same_count, count
+        if self.min_samples > 0 and count < self.min_samples:
+            max_width = max(abs(rank - target_rank) for rank in self.level_ranks.values())
+            for k in range(1, max_width - default_width + 1):
+                width = default_width + k
+                window = self._levels_within(target_rank, width)
+                count = self._window_count(window)
+                steps = k
+                if count >= self.min_samples:
+                    break
+        return window, steps, same_count, count, width, default_width, steps > 0
 
     def _build_eligible(self, samples: list[dict]) -> list[dict]:
         out = []
@@ -323,6 +341,9 @@ def estimate_layers(
         relax_steps = ctx.level_relax_steps
         same_level_count = ctx.same_level_sample_count
         level_count = ctx.level_sample_count
+        window_width = ctx.level_window_width
+        window_default = ctx.level_window_default
+        window_extended = ctx.level_window_extended
         for match_key, tag, bucket in _bucket_samples(ctx, layer, level_window):
             mw = MATCH_WEIGHT[match_key]
             selected.extend((s, ctx.weight(s, mw)) for s in bucket)
@@ -433,6 +454,9 @@ def estimate_layers(
                 s.get("attribute_level") for s, _ in selected if s.get("attribute_level")
             }),
             "level_relax_steps": relax_steps,
+            "level_window": window_width,
+            "level_window_default": window_default,
+            "level_window_extended": window_extended,
             "same_level_sample_count": same_level_count,
             "level_sample_count": level_count,
             "prior_kind": prior_kind,

@@ -123,7 +123,15 @@
         </el-form-item>
         <el-form-item label="同等级最小样本数">
           <el-input-number v-model="form.min_samples_per_tier" :min="1" :max="100" />
-          <div class="tip">同等级样本不足时按 rank 逐档放宽，并把放宽档数写入推断结果与警告。</div>
+          <div class="tip">窗口内样本仍不足时按 rank 继续逐档放宽，并把放宽档数写入推断结果与警告。</div>
+        </el-form-item>
+        <el-form-item label="样本池窗口">
+          <el-select v-model="form.level_window_default" style="width: 260px">
+            <el-option label="0：严格同档" :value="0" />
+            <el-option label="1：上下各一档（默认）" :value="1" />
+            <el-option label="2：上下各两档" :value="2" />
+          </el-select>
+          <div class="tip">分值制默认纳入目标档 ±N 档；样本等权，不额外按距离加权。legacy 方案恒为严格同档。</div>
         </el-form-item>
       </el-form>
 
@@ -192,8 +200,15 @@
           <div v-if="trialResult.unrecognized?.length" class="unrecognized">
             无法识别：{{ trialResult.unrecognized.join('、') }}
           </div>
+          <div v-if="trialResult.level_scheme === 'multi_tier'" class="tip">
+            样本池窗口 ±{{ trialResult.level_window_default }}
+            <span v-if="(trialResult.window_levels || []).length">
+              （纳入 {{ trialResult.window_levels.join('、') }}，共 {{ trialResult.window_sample_count }} 条）
+            </span>
+            · 严格同档 {{ trialResult.same_level_sample_count }} 条
+          </div>
           <div v-if="trialResult.will_relax" class="fold-note">
-            同等级样本 {{ trialResult.same_level_sample_count }} 条，少于 {{ trialResult.min_samples_per_tier }} 条，推断时会按 rank 放宽。
+            窗口内样本少于 {{ trialResult.min_samples_per_tier }} 条，推断时会按 rank 继续放宽。
           </div>
         </div>
       </el-card>
@@ -243,6 +258,7 @@ const form = reactive({
   top1_score: 3,
   top2_score: 1,
   min_samples_per_tier: 8,
+  level_window_default: 1,
   tier_rules: [],
 })
 
@@ -258,6 +274,7 @@ const LABELS = {
   top2_score: 'top2 分值',
   tier_rules: '分档规则',
   min_samples_per_tier: '同等级最小样本数',
+  level_window_default: '样本池窗口',
 }
 
 function splitList(value) {
@@ -286,6 +303,7 @@ function applyConfig(config) {
   form.top1_score = Number(config.top1_score || 3)
   form.top2_score = Number(config.top2_score || 1)
   form.min_samples_per_tier = Number(config.min_samples_per_tier || 8)
+  form.level_window_default = Number(config.level_window_default ?? 1)
   form.tier_rules = (config.tier_rules || []).map((rule, idx) => ({
     name: rule.name || '',
     rank: Number(rule.rank ?? idx),
@@ -328,6 +346,7 @@ function buildPayload() {
     top1_score: Number(form.top1_score),
     top2_score: Number(form.top2_score),
     min_samples_per_tier: Number(form.min_samples_per_tier),
+    level_window_default: Number(form.level_window_default),
     tier_rules: form.tier_rules.map((rule) => ({
       name: String(rule.name || '').trim(),
       rank: Number(rule.rank),

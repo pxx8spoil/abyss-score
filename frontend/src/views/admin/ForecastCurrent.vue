@@ -29,8 +29,14 @@
           <el-tag size="small" :type="preview.level === 'top0' || preview.level === 'top1' ? 'danger' : 'success'">{{ preview.canonical }}</el-tag>
           <span class="tip">等级 {{ preview.level_label || preview.level }} · 分值 {{ preview.score ?? '—' }}</span>
           <span v-if="preview.folded" class="tip">· 已触发折算：{{ preview.note }}</span>
-          <span v-if="!preview.overflow && preview.will_relax" class="tip">
-            · 同等级样本 {{ preview.same_level_sample_count }} 条，推断时会放宽
+          <span v-if="!preview.overflow && preview.level_scheme === 'multi_tier' && preview.level !== 'other'" class="tip">
+            · 窗口 ±{{ preview.level_window_default }}
+            <template v-if="(preview.window_levels || []).length">
+              （{{ preview.window_levels.join('、') }}，{{ preview.window_sample_count }} 条）
+            </template>
+          </span>
+          <span v-if="!preview.overflow && preview.will_relax" class="warn-text">
+            · 窗口内样本不足，推断时会继续放宽
           </span>
           <span v-if="(preview.unrecognized || []).length" class="warn-text">
             · 未识别：{{ preview.unrecognized.join('、') }}（按 other 处理）
@@ -158,8 +164,13 @@
           <el-table-column label="样本来源" width="160">
             <template #default="{ row }">
               <div>{{ (row.level_used || []).join('、') || '—' }}</div>
-              <div class="tip">样本 {{ row.sample_count ?? 0 }} 条<span v-if="row.same_level_sample_count !== undefined"> / 同级 {{ row.same_level_sample_count }}</span></div>
-              <div v-if="row.level_relax_steps" class="warn-text">放宽 {{ row.level_relax_steps }} 档</div>
+              <div class="tip">
+                窗口 ±{{ row.level_window ?? 0 }} ·
+                样本 {{ row.sample_count ?? 0 }} 条<span v-if="row.same_level_sample_count !== undefined"> / 同级 {{ row.same_level_sample_count }}</span>
+              </div>
+              <div v-if="row.level_window_extended" class="warn-text">
+                额外放宽 {{ row.level_relax_steps }} 档至 ±{{ row.level_window }}
+              </div>
             </template>
           </el-table-column>
           <el-table-column label="备注" min-width="220" prop="reason" show-overflow-tooltip />

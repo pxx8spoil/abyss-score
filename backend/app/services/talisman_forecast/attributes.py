@@ -45,6 +45,8 @@ DEFAULT_TIER_RULES = [
     {"name": "other", "rank": 6, "score_min": 0, "score_max": 0, "fallback": True},
 ]
 DEFAULT_MIN_SAMPLES_PER_TIER = 8
+# 分值制默认纳入目标档上下各一档（±1）；legacy 不生效，始终严格同档
+DEFAULT_LEVEL_WINDOW = 1
 LEVEL_SCHEMES = ("legacy", "multi_tier")
 # 游戏规则：一队最多 3 个属性，分值上限 2×top1 + 1×top2 = 7
 MAX_ATTRIBUTES = 3

@@ -41,6 +41,7 @@ _NEW_COLUMNS = {
         ("top2_score", "INT NULL DEFAULT 1"),
         ("tier_rules", "JSON NULL"),
         ("min_samples_per_tier", "INT NULL DEFAULT 8"),
+        ("level_window_default", "INT NULL DEFAULT 1"),
     ],
     "talisman_forecast": [
         ("week_key", "VARCHAR(32) NULL"),

@@ -114,6 +114,7 @@ def cmd_backtest(db, args) -> int:
             "level_scheme": args.level_scheme,
             "fold_top2_enabled": args.level_scheme == "legacy" and bool(args.fold_top2),
             "min_samples_per_tier": int(args.min_samples),
+            "level_window_default": int(args.level_window),
         }
     result = run_backtest(db, high_cost_mode=args.high_cost_mode, tier_config_override=tier_config)
     _print(result)
@@ -307,7 +308,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--level-scheme", choices=["legacy", "multi_tier"], default=None)
     p.add_argument("--fold-top2", action="store_true", help="legacy 方案下启用 3×top2 折算（默认关）")
     p.add_argument("--min-samples", type=int, default=8, help="同等级最小样本数，默认 8")
-    p.add_argument("--compare-levels", action="store_true", help="旧方案 vs 分值制新方案对比")
+    p.add_argument("--level-window", type=int, default=1,
+                   help="分值制样本池窗口（目标档 ±N，0=严格同档），默认 1")
+    p.add_argument("--compare-levels", action="store_true",
+                   help="A 严格同档 / B ±1 档 / C 旧方案 三套对比")
     p.set_defaults(func=cmd_backtest)
 
     p = sub.add_parser("forecast", help="对指定轮次做推断")

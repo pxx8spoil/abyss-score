@@ -783,17 +783,34 @@ def preview_attribute_config(payload: dict, db: Session = Depends(get_db)):
     level_counts = _level_sample_counts(db, tier)
     min_samples = int(tier.get("min_samples_per_tier") or 0)
     same_count = level_counts.get(info["level"], 0)
+    multi = attributes.level_scheme(tier) == "multi_tier"
+    window_default = int(tier.get("level_window_default") or 0) if multi else 0
+    target_rank = attributes.tier_rank_map(tier).get(info["level"])
+    window_levels = []
+    if multi and target_rank is not None:
+        window_levels = sorted(
+            name for name, rank in attributes.tier_rank_map(tier).items()
+            if abs(rank - target_rank) <= window_default
+        )
+    window_count = (
+        sum(int(level_counts.get(name, 0)) for name in window_levels)
+        if window_levels else same_count
+    )
     return {
         **info,
         "folded": bool(info.get("note")),
         "level_label": {"other": "无法识别（other）"}.get(info["level"], info["level"]),
         "level_counts": level_counts,
+        "level_scheme": attributes.level_scheme(tier),
         "min_samples_per_tier": min_samples,
+        "level_window_default": window_default,
+        "window_levels": window_levels,
+        "window_sample_count": window_count,
         "will_relax": bool(
-            attributes.level_scheme(tier) == "multi_tier"
+            multi
             and info["level"] != "other"
             and min_samples > 0
-            and same_count < min_samples
+            and window_count < min_samples
         ),
         "same_level_sample_count": same_count,
     }

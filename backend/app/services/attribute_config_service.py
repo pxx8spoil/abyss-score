@@ -44,6 +44,8 @@ DEFAULT_CONFIG = {
     "top2_score": attributes.DEFAULT_TOP2_SCORE,
     "tier_rules": copy.deepcopy(attributes.DEFAULT_TIER_RULES),
     "min_samples_per_tier": attributes.DEFAULT_MIN_SAMPLES_PER_TIER,
+    # 分值制样本池默认窗口（±N 档）；0=严格同档。legacy 不生效
+    "level_window_default": attributes.DEFAULT_LEVEL_WINDOW,
 }
 
 EDITABLE_KEYS = tuple(DEFAULT_CONFIG.keys())
@@ -128,6 +130,13 @@ def _validate(payload: dict) -> dict:
         raise ValueError("同等级最小样本数只能是 1~100")
 
     try:
+        level_window = int(payload.get("level_window_default", attributes.DEFAULT_LEVEL_WINDOW))
+    except (TypeError, ValueError):
+        raise ValueError("样本池窗口必须是整数")
+    if not 0 <= level_window <= 5:
+        raise ValueError("样本池窗口只能是 0~5（0 表示严格同档）")
+
+    try:
         top1_score = int(payload.get("top1_score", attributes.DEFAULT_TOP1_SCORE))
         top2_score = int(payload.get("top2_score", attributes.DEFAULT_TOP2_SCORE))
     except (TypeError, ValueError):
@@ -147,6 +156,7 @@ def _validate(payload: dict) -> dict:
         "top2_score": top2_score,
         "tier_rules": _validate_tier_rules(payload.get("tier_rules")),
         "min_samples_per_tier": min_samples,
+        "level_window_default": level_window,
     }
 
 
@@ -225,7 +235,7 @@ def _ensure_new_fields(db: Session, row: AttributeTierConfig) -> AttributeTierCo
     """老库补列后为 NULL 的新配置项写入默认值，不改已有值。"""
     changed = False
     for key in ("level_scheme", "tier_rules", "min_samples_per_tier",
-                "top1_score", "top2_score", "fold_top2_enabled"):
+                "level_window_default", "top1_score", "top2_score", "fold_top2_enabled"):
         if getattr(row, key, None) is None:
             setattr(row, key, copy.deepcopy(DEFAULT_CONFIG[key]))
             changed = True

@@ -263,14 +263,16 @@ def compute_forecast(
     ]
     if relaxed_layers:
         steps = sorted({int(est.get("level_relax_steps") or 0) for est in relaxed_layers})
+        widths = sorted({int(est.get("level_window") or 0) for est in relaxed_layers})
+        default_width = int(relaxed_layers[0].get("level_window_default") or 0)
         used_levels = sorted({
             level for est in relaxed_layers for level in (est.get("level_used") or [])
         })
         same_count = min(int(est.get("same_level_sample_count") or 0) for est in relaxed_layers)
         warnings.append(
-            f"同等级（{level}）样本仅 {same_count} 条，已放宽 "
-            f"{'、'.join(str(x) for x in steps)} 档匹配"
-            f"（实际使用等级：{'、'.join(used_levels) or '—'}）"
+            f"同等级（{level}）样本仅 {same_count} 条，样本池窗口从 ±{default_width} "
+            f"放宽到 ±{'、±'.join(str(x) for x in widths)}（额外放宽 "
+            f"{'、'.join(str(x) for x in steps)} 档；实际使用等级：{'、'.join(used_levels) or '—'}）"
         )
 
     has_any_sample = any(e.get("sample_count", 0) > 0 for e in estimates.values())
@@ -398,6 +400,9 @@ def compute_forecast(
             "can_clear_once": bool(est.get("boss_hp")) and float(est.get("d1_mid") or 0) >= float(est.get("boss_hp") or 0),
             "level_used": est.get("level_used") or [],
             "level_relax_steps": int(est.get("level_relax_steps") or 0),
+            "level_window": int(est.get("level_window") or 0),
+            "level_window_default": int(est.get("level_window_default") or 0),
+            "level_window_extended": bool(est.get("level_window_extended")),
             "level_sample_count": int(est.get("level_sample_count") or 0),
             "same_level_sample_count": int(est.get("same_level_sample_count") or 0),
             "options": [
@@ -509,6 +514,11 @@ def compute_forecast(
         "rule_version": RULE_VERSION,
         "high_cost_mode": high_cost_mode,
         "level_relaxation": {
+            "window_default": int(tier_config.get("level_window_default") or 0),
+            "window_used": sorted({
+                int(e.get("level_window") or 0) for e in estimates.values()
+            }),
+            "window_extended_layers": len(relaxed_layers),
             "steps": max((int(e.get("level_relax_steps") or 0) for e in estimates.values()), default=0),
             "same_level_sample_count": (
                 min(int(e.get("same_level_sample_count") or 0)

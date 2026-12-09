@@ -387,7 +387,9 @@ sudo systemctl status abyss-score
 - 使用加权中位数聚合；有效样本量 `n_eff >= 4` 时停止继续补桶。
 - 小样本做收缩（`k = 5`）；同层没有样本时按相邻层或全局比例退化。
 - 跨赛季样本按赛季强度 delta 修正（当前默认 S17 = +10%）。
-- **候选样本等级必须与目标等级一致**。同等级全库可用样本少于 `min_samples_per_tier`（默认 8）时，按 rank 逐档放宽；放宽档数、实际使用的等级和样本数写入推断结果与警告，例如“同等级（top3）样本仅 0 条，已放宽 1 档匹配”。
+- **分值制默认纳入目标档上下各一档**：`level_window_default=1`，按 rank 距离把目标档 ±1 档的样本一起放进候选池；可配置为 0（严格同档）或 2（±2 档）。窗口内样本等权参与加权中位数/分位数，只有时间衰减和匹配权重，不额外按档距加权。
+- 窗口内可用样本仍少于 `min_samples_per_tier`（默认 8）时，按 rank 继续逐档放宽；实际窗口宽度、额外放宽档数、实际使用的等级和样本数写入推断结果与警告，例如“同等级（top3）样本仅 0 条，样本池窗口从 ±1 放宽到 ±2”。
+- `legacy` 方案只有 top1/top2/other 三档，窗口恒为严格同档（0），不做放宽。
 
 ### 9.1.1 属性分级（分值制）
 
@@ -448,21 +450,23 @@ D1_per100 = D1 × 100 / N_history
 
 ### 9.5 回测表现
 
-当前使用按时间切分的四折回测（每折只用严格更早的样本，避免泄漏）。新旧分级用同一批 fold 对比：
+当前使用按时间切分的四折回测（每折只用严格更早的样本，避免泄漏）。三套配置用同一批 fold 对比：
 
-| 指标 | 旧方案（legacy + 折算） | 新方案（分值制 7 档） |
-| --- | --- | --- |
-| fold 数 | 4 | 4 |
-| 最高层精确命中率 | 50.00% | 50.00% |
-| 最高层 ±1 命中率 | 75.00% | 75.00% |
-| 最高层 MAE | 2.00 层 | 2.00 层 |
-| 总符 WAPE | 4.15% | 4.92% |
-| 总符 MAE | 4.00 张 | 4.75 张 |
-| 次数判断准确率 | 77.19% | 77.19% |
+| 指标 | A 严格同档（window=0） | B 上下各一档（window=1） | C 旧方案（legacy + 折算） |
+| --- | --- | --- | --- |
+| fold 数 | 4 | 4 | 4 |
+| 最高层精确命中率 | 50.00% | 50.00% | 50.00% |
+| 最高层 ±1 命中率 | 75.00% | 75.00% | 75.00% |
+| 最高层 MAE | 2.00 层 | 2.00 层 | 2.00 层 |
+| 总符 WAPE | 4.92% | 4.92% | **4.15%** |
+| 总符 MAE | 4.75 张 | 4.75 张 | **4.00 张** |
+| 次数判断准确率 | 77.19% | 77.19% | 77.19% |
+| 平均每层样本量 | 0.553 | 0.553 | 0.421 |
+| 额外放宽层数 | 76（4/4 fold） | 38（2/4 fold） | 0 |
 
-新方案每档样本量（全库周×层样本）：top0 18、top2 26、top3 17、top4 14、top5 34，**top1 为 0**。同等级最小样本数按 8 计算时，4 个 fold 全部发生放宽（放宽 1 档 38 层、放宽 4 档 38 层）。
+分值制每档样本量（全库周×层）：top0 18、top2 26、top3 17、top4 14、top5 34，**top1 为 0**。B 用默认 ±1 窗口覆盖了 A 需要放宽才能拿到的样本，因此精度与 A 完全相同；但 B 仍比 C 的 WAPE 差 0.77 个百分点，且 top1 无样本、2/4 fold 仍需额外放宽。
 
-按预设闸门（±1 命中率下降 > 5pp，或关键等级样本 < 5 导致多数周放宽）判断，**新方案暂不替换默认值**，默认仍为 `legacy`；可在「属性配置」页切换 `multi_tier` 观察后续数据。历史属性组件数量分布：1 个 34 条、2 个 40 条、3 个 35 条，超过 3 个的原始写法 0 条。
+结论：**B 没有明显优于 A 和 C，默认保持 `legacy`**；`multi_tier + level_window_default=1` 保留为可配置选项，待 top1 档积累到 ≥5 条样本后再复测。历史属性组件数量分布：1 个 34 条、2 个 40 条、3 个 35 条，超过 3 个的原始写法 0 条。
 
 > 回测只有 4 折，且高层样本很少，以上结果**仅供参考**，不代表稳定线上精度。
 
@@ -475,7 +479,7 @@ D1_per100 = D1 × 100 / N_history
 | 本周推断 | `/admin/forecast` | 展示当前轮次最新推断结果，包括属性解析、最高层区间、总符/耗时/失败、置信度和逐层摘要；可手动重跑 |
 | 逐层方案 | `/admin/forecast/layers` | 展示符数/失败/耗时预算余量，以及每层 1 / 1.5 / 2 次方案、所需补符和最终推荐 |
 | 规则配置 | `/admin/forecast/settings` | 修改资源预算、时间模型、最高层、高消耗模式、top2 折算、锁定期和解释器开关；带变更日志 |
-| 属性配置 | `/admin/forecast/attributes` | 维护 top1/top2 名单与别名、后缀规则、分值权重、分档区间、最小样本数；支持等级试算 |
+| 属性配置 | `/admin/forecast/attributes` | 维护 top1/top2 名单与别名、后缀规则、分值权重、分档区间、样本池窗口、最小样本数；支持等级试算 |
 
 对应 CLI：
 
@@ -484,8 +488,8 @@ cd backend
 python forecast_cli.py check
 python forecast_cli.py seed
 python forecast_cli.py backtest --high-cost-mode prefer_talisman
-python forecast_cli.py backtest --compare-levels   # 旧方案 vs 分值制对比
-python forecast_cli.py backtest --level-scheme multi_tier --min-samples 8
+python forecast_cli.py backtest --compare-levels   # A 严格同档 / B ±1 档 / C 旧方案 三套对比
+python forecast_cli.py backtest --level-scheme multi_tier --level-window 1 --min-samples 8
 python forecast_cli.py forecast --round-id <round-id> --element <属性>
 python forecast_cli.py outcome --round-id <round-id>
 python forecast_cli.py selftest

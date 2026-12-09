@@ -71,8 +71,11 @@ def run_backtest(
     time_abs_error = 0.0
     time_compared = 0
     relax_counter: Counter = Counter()
+    window_counter: Counter = Counter()
     relaxed_folds = 0
     total_plan_layers = 0
+    sample_count_sum = 0
+    sample_count_layers = 0
 
     for rnd in rounds:
         meta = seq_map.get(rnd.id, {})
@@ -179,6 +182,10 @@ def run_backtest(
             if int(row.get("level_relax_steps") or 0) > 0
         ]
         total_plan_layers += len(pred["plan"])
+        for row in pred["plan"]:
+            sample_count_sum += int(row.get("sample_count") or 0)
+            sample_count_layers += 1
+            window_counter[int(row.get("level_window") or 0)] += 1
         for steps in fold_relax_layers:
             relax_counter[steps] += 1
         if fold_relax_layers:
@@ -277,11 +284,17 @@ def run_backtest(
             level: len(round_ids) for level, round_ids in sorted(level_rounds.items())
         },
         "level_relaxation": {
+            "window_default": int(tier_config.get("level_window_default") or 0),
+            "window_distribution": dict(sorted(window_counter.items())),
             "steps_distribution": dict(sorted(relax_counter.items())),
             "relaxed_layers": sum(relax_counter.values()),
             "total_plan_layers": total_plan_layers,
             "relaxed_folds": relaxed_folds,
             "relaxed_fold_rate": round(relaxed_folds / folds, 4) if folds else None,
+        },
+        "sample_stats": {
+            "avg_sample_count": round(sample_count_sum / sample_count_layers, 3) if sample_count_layers else None,
+            "total_plan_layers": sample_count_layers,
         },
         "sample_rounds": sum(
             1 for r in all_samples
@@ -328,23 +341,34 @@ def _component_distribution(db: Session, tier_config: dict) -> dict:
 
 
 def compare_level_schemes(db: Session, high_cost_mode: str | None = None) -> dict:
-    """旧方案 vs 分值制新方案：同一 walk-forward 折上各跑一遍并对比。"""
+    """A 严格同档 / B 上下各一档 / C 旧方案：同一批 fold 各跑一遍并对比。"""
     base = attribute_config_service.get_config(db)
     raw_samples = reverse_all_samples(db)["samples"]
+    min_samples = int(base.get("min_samples_per_tier") or 8)
     configs = {
-        # 旧方案：top1/top2/other + 3×top2 折算，不做放宽
-        "legacy": {
+        # A：分值制，严格同档；样本不足时仍按第二层逻辑逐档放宽
+        "A_strict": {
+            **base,
+            "level_scheme": "multi_tier",
+            "fold_top2_enabled": False,
+            "min_samples_per_tier": min_samples,
+            "level_window_default": 0,
+        },
+        # B：分值制，默认目标档 ±1 档进池；不足时继续放宽
+        "B_window1": {
+            **base,
+            "level_scheme": "multi_tier",
+            "fold_top2_enabled": False,
+            "min_samples_per_tier": min_samples,
+            "level_window_default": 1,
+        },
+        # C：旧方案 top1/top2/other + 3×top2 折算；窗口仅在 multi_tier 生效
+        "C_legacy": {
             **base,
             "level_scheme": "legacy",
             "fold_top2_enabled": True,
             "min_samples_per_tier": 0,
-        },
-        # 新方案：分值制 7 档 + 同等级优先 + 不足时按 rank 放宽
-        "multi_tier": {
-            **base,
-            "level_scheme": "multi_tier",
-            "fold_top2_enabled": False,
-            "min_samples_per_tier": int(base.get("min_samples_per_tier") or 8),
+            "level_window_default": 0,
         },
     }
     results: dict[str, dict] = {}
@@ -357,42 +381,70 @@ def compare_level_schemes(db: Session, high_cost_mode: str | None = None) -> dic
             samples_pool_override=pool,
         )
 
-    legacy = results["legacy"]["metrics"]
-    multi = results["multi_tier"]["metrics"]
-    new_counts = results["multi_tier"]["sample_level_counts"]
+    metrics = {name: results[name]["metrics"] for name in configs}
+    counts = {name: results[name]["sample_level_counts"] for name in configs}
+    stats = {name: results[name]["sample_stats"] for name in configs}
+    relax = {name: results[name]["level_relaxation"] for name in configs}
+
+    a, b, c = metrics["A_strict"], metrics["B_window1"], metrics["C_legacy"]
     key_levels = ["top0", "top1", "top2", "top3", "top4", "top5"]
-    thin_levels = [name for name in key_levels if int(new_counts.get(name, 0)) < 5]
-    pm1_delta = None
-    if legacy.get("top_layer_pm1_rate") is not None and multi.get("top_layer_pm1_rate") is not None:
-        pm1_delta = round(multi["top_layer_pm1_rate"] - legacy["top_layer_pm1_rate"], 4)
-    relax_rate = results["multi_tier"]["level_relaxation"].get("relaxed_fold_rate")
+    thin_levels = [name for name in key_levels if int(counts["B_window1"].get(name, 0)) < 5]
+    relax_rate = relax["B_window1"].get("relaxed_fold_rate")
+
+    def _better(better_metrics: dict, reference: dict) -> bool:
+        """B 在 ±1 不降、WAPE 更低、精确命中不降时视为更优。"""
+        try:
+            return (
+                float(better_metrics["top_layer_pm1_rate"]) >= float(reference["top_layer_pm1_rate"])
+                and float(better_metrics["total_talismans_wape"]) < float(reference["total_talismans_wape"])
+                and float(better_metrics["top_layer_exact_rate"]) >= float(reference["top_layer_exact_rate"])
+            )
+        except (TypeError, ValueError):
+            return False
+
+    better_than_a = _better(b, a)
+    better_than_c = _better(b, c)
+    clearly_better = (
+        better_than_a and better_than_c
+        and not (thin_levels and relax_rate is not None and relax_rate > 0.5)
+    )
     reasons = []
-    if pm1_delta is not None and pm1_delta < -0.05:
-        reasons.append(f"新方案 ±1 命中率下降 {abs(pm1_delta) * 100:.1f} 个百分点（>5pp）")
-    if thin_levels:
-        reasons.append(f"新方案样本量 <5 的等级：{'、'.join(thin_levels)}")
-    if thin_levels and relax_rate is not None and relax_rate > 0.5:
-        reasons.append(f"多数 fold 发生放宽（{relax_rate * 100:.0f}%）且存在样本不足等级")
-    verdict = "legacy" if reasons else "multi_tier"
+    if clearly_better:
+        reasons.append("B（±1 档）在 ±1 命中率不降的前提下 WAPE 低于 A 与 C")
+    else:
+        if not better_than_a:
+            reasons.append("B 相对 A 未同时满足 ±1 不降且 WAPE 更低")
+        if not better_than_c:
+            reasons.append("B 相对 C 未同时满足 ±1 不降且 WAPE 更低")
+        if thin_levels and relax_rate is not None and relax_rate > 0.5:
+            reasons.append(
+                f"B 仍有样本量 <5 的等级（{'、'.join(thin_levels)}），"
+                f"且 {relax_rate * 100:.0f}% 的 fold 发生额外放宽"
+            )
+    verdict = "multi_tier+window1" if clearly_better else "legacy"
 
     return {
-        "folds": {
-            "legacy": results["legacy"]["folds"],
-            "multi_tier": results["multi_tier"]["folds"],
+        "folds": {name: results[name]["folds"] for name in configs},
+        "configs": {
+            name: {
+                "level_scheme": cfg["level_scheme"],
+                "level_window_default": cfg["level_window_default"],
+                "min_samples_per_tier": cfg["min_samples_per_tier"],
+                "fold_top2_enabled": cfg["fold_top2_enabled"],
+            }
+            for name, cfg in configs.items()
         },
-        "metrics": {"legacy": legacy, "multi_tier": multi},
-        "sample_level_counts": {
-            "legacy": results["legacy"]["sample_level_counts"],
-            "multi_tier": new_counts,
-        },
+        "metrics": metrics,
+        "sample_stats": stats,
+        "level_relaxation": relax,
+        "sample_level_counts": counts,
         "sample_level_rounds": {
-            "legacy": results["legacy"]["sample_level_rounds"],
-            "multi_tier": results["multi_tier"]["sample_level_rounds"],
+            name: results[name]["sample_level_rounds"] for name in configs
         },
-        "level_relaxation": results["multi_tier"]["level_relaxation"],
-        "pm1_delta": pm1_delta,
         "thin_levels": thin_levels,
-        "component_distribution": _component_distribution(db, configs["multi_tier"]),
+        "better_than_A": better_than_a,
+        "better_than_C": better_than_c,
+        "component_distribution": _component_distribution(db, configs["B_window1"]),
         "recommended": verdict,
-        "reasons": reasons or ["新方案未触发否决条件"],
+        "reasons": reasons or ["未触发否决条件"],
     }

@@ -31,6 +31,8 @@ class AttributeTierConfig(Base):
     # [{"name": "top0", "rank": 0, "score_min": 6, "score_max": 999}, ...]
     tier_rules: Mapped[list] = mapped_column(JSON, nullable=False)
     min_samples_per_tier: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
+    # 分值制样本池默认窗口：目标档 ±N 档纳入；0=严格同档，legacy 不生效
+    level_window_default: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
 
     updated_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())
