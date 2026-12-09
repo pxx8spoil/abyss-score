@@ -136,6 +136,10 @@
           <el-descriptions-item label="finish_reason">{{ result.finish_reason || '—' }}</el-descriptions-item>
           <el-descriptions-item label="推理 Token">{{ result.reasoning_tokens ?? '—' }}</el-descriptions-item>
           <el-descriptions-item label="max_tokens">{{ result.max_tokens ?? '—' }}</el-descriptions-item>
+          <el-descriptions-item label="解析容错">
+            {{ result.parse_fallback || '无' }}
+            <span v-if="(result.derived_fields || []).length">（推断：{{ result.derived_fields.join('、') }}）</span>
+          </el-descriptions-item>
         </el-descriptions>
 
         <el-alert
@@ -256,7 +260,7 @@
                 :title="row.totals_warning || `总数已按逐层修正（原 ${row.totals_original} → ${row.total_talismans}）`"
               />
               <div v-if="row.status === 'success'" class="error-meta">
-                重试 {{ row.retry_count ?? 0 }} 次（思考 {{ row.retry_thinking ?? 0 }} / 自洽 {{ row.retry_consistency ?? 0 }}）· finish_reason={{ row.finish_reason || '—' }} · 推理 Token {{ row.reasoning_tokens ?? '—' }}
+                重试 {{ row.retry_count ?? 0 }} 次（思考 {{ row.retry_thinking ?? 0 }} / 自洽 {{ row.retry_consistency ?? 0 }}）· 解析容错 {{ row.parse_fallback || '无' }} · finish_reason={{ row.finish_reason || '—' }} · 推理 Token {{ row.reasoning_tokens ?? '—' }}
               </div>
               <div class="expand-title">原始响应</div>
               <pre class="raw">{{ row.raw_response || '—' }}</pre>
@@ -457,6 +461,7 @@ const errorMetaText = computed(() => {
   if (m.retry_count !== null && m.retry_count !== undefined) parts.push(`retry_count=${m.retry_count}`)
   if (m.retry_thinking !== null && m.retry_thinking !== undefined) parts.push(`retry_thinking=${m.retry_thinking}`)
   if (m.retry_consistency !== null && m.retry_consistency !== undefined) parts.push(`retry_consistency=${m.retry_consistency}`)
+  if (m.parse_fallback) parts.push(`parse_fallback=${m.parse_fallback}`)
   if (m.max_tokens !== null && m.max_tokens !== undefined) parts.push(`max_tokens=${m.max_tokens}`)
   return parts.join(' · ')
 })
@@ -725,6 +730,7 @@ async function pollTask() {
         retry_count: task.retry_count,
         retry_thinking: task.retry_thinking,
         retry_consistency: task.retry_consistency,
+        parse_fallback: task.parse_fallback,
         max_tokens: task.max_tokens,
       }
       stopTimers()

@@ -231,6 +231,81 @@ def test_totals_consistency_correction(db, monkeypatch):
     assert result["layers_check"]["ok"] is True
 
 
+def test_bare_array_fallback(db, monkeypatch):
+    """模型只返回顶层 layers 数组时，按数组推断顶层字段。"""
+    monkeypatch.setattr(svc, "_post_chat", _fake_post(json.dumps(_layers(58), ensure_ascii=False)))
+    result = svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
+    assert result["status"] == "success"
+    assert result["parse_fallback"] == "bare_array"
+    parsed = result["result"]
+    assert parsed["top_layer"] == 58
+    assert parsed["total_talismans"] == 3
+    assert parsed["total_time_minutes"] == 9.0
+    assert parsed["failures_used"] == 0.0
+    assert parsed["reason"] == ""
+    assert set(result["derived_fields"]) == {
+        "top_layer",
+        "total_talismans",
+        "total_time_minutes",
+        "failures_used",
+        "reason",
+    }
+    assert result["layers_check"]["ok"] is True
+    assert result["layers_check"]["talismans_sum"] == 3
+
+
+def test_wrapped_array_fallback(db, monkeypatch):
+    """plan/data/result 包裹数组时，取内部 layers 并按打法推算耗时与失败。"""
+    layers = [
+        {"layer": 56, "attempts": "1次", "talismans": 1, "hp_remaining": 0, "note": "a"},
+        {"layer": 57, "attempts": "1.5次", "talismans": 1, "hp_remaining": 0, "note": "b"},
+        {"layer": 58, "attempts": "2次", "talismans": 1, "hp_remaining": 0, "note": "c"},
+    ]
+    monkeypatch.setattr(
+        svc, "_post_chat", _fake_post(json.dumps({"plan": layers}, ensure_ascii=False))
+    )
+    result = svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
+    assert result["status"] == "success"
+    assert result["parse_fallback"] == "wrapped"
+    parsed = result["result"]
+    assert parsed["top_layer"] == 58
+    assert parsed["total_talismans"] == 3
+    assert parsed["total_time_minutes"] == 17.0
+    assert parsed["failures_used"] == 1.5
+    assert result["layers_check"]["ok"] is True
+
+
+def test_single_object_array_fallback(db, monkeypatch):
+    """顶层是单元素数组且元素含 layers 时，按 wrapped 解析。"""
+    payload = json.loads(_valid_content(58))
+    monkeypatch.setattr(
+        svc, "_post_chat", _fake_post(json.dumps([payload], ensure_ascii=False))
+    )
+    result = svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
+    assert result["status"] == "success"
+    assert result["parse_fallback"] == "wrapped"
+    assert result["result"]["top_layer"] == 58
+    assert result["result"]["total_talismans"] == 3
+
+
+def test_bare_array_missing_optional_fields(db, monkeypatch):
+    """数组层缺少 hp_remaining/note 时按容错默认值补齐。"""
+    layers = [
+        {"layer": 56, "attempts": "1次", "talismans": 2},
+        {"layer": 57, "attempts": "1次", "talismans": 0},
+        {"layer": 58, "attempts": "1次", "talismans": 0},
+    ]
+    monkeypatch.setattr(svc, "_post_chat", _fake_post(json.dumps(layers, ensure_ascii=False)))
+    result = svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
+    assert result["status"] == "success"
+    assert result["parse_fallback"] == "bare_array"
+    parsed = result["result"]
+    assert parsed["top_layer"] == 58
+    assert parsed["total_talismans"] == 2
+    assert all(item["hp_remaining"] == 0 for item in parsed["layers"])
+    assert result["layers_check"]["ok"] is True
+
+
 def test_empty_content_retry_success(db, monkeypatch):
     calls = {"n": 0}
 

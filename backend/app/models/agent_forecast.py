@@ -78,6 +78,12 @@ class AgentForecast(Base):
     totals_corrected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     totals_original: Mapped[int | None] = mapped_column(Integer, nullable=True)
     totals_warning: Mapped[str | None] = mapped_column(Text, nullable=True)
+    parse_fallback: Mapped[str | None] = mapped_column(
+        String(16), nullable=True, comment="容错解析分支：bare_array/wrapped"
+    )
+    derived_fields: Mapped[str | None] = mapped_column(
+        Text, nullable=True, comment="容错解析时推断出的字段（逗号分隔）"
+    )
     created_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[str] = mapped_column(DateTime, server_default=func.now(), index=True)
     started_at: Mapped[str | None] = mapped_column(DateTime, nullable=True)

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import socket
 import threading
@@ -27,6 +28,7 @@ from app.models.season import Season
 from app.services import attribute_config_service, forecast_settings_service, layer_config_service
 from app.services.talisman_forecast import attributes
 from app.services.talisman_forecast.constants import (
+    BASE_LOW_LAYER_MINUTES,
     DEFAULT_HIGH_LAYER_START,
     DEFAULT_MAX_FAILURES,
     DEFAULT_PARTICIPANTS,
@@ -38,6 +40,7 @@ from app.services.talisman_forecast.constants import (
     LOW_LAYER_MINUTES,
     LOW_LAYER_START,
     MAX_TOTAL_MINUTES,
+    layer_time_minutes_map,
 )
 from app.services.talisman_forecast.d1_reverse import reverse_all_samples
 from app.services.talisman_forecast.service import compute_forecast
@@ -49,6 +52,10 @@ MAX_LAYERS_PER_ROUND = 12
 MAX_MODEL_WORKERS = max(1, int(os.getenv("ABYSS_AGENT_MAX_WORKERS", "4")))
 _AGENT_SEMAPHORE = threading.BoundedSemaphore(MAX_MODEL_WORKERS)
 ALLOWED_ATTEMPTS = ("1次", "1.5次", "2次")
+ATTEMPTS_VALUE = {"1次": 1.0, "1.5次": 1.5, "2次": 2.0}
+ATTEMPT_FAILURES = {1.0: 0.0, 1.5: 0.5, 2.0: 1.0}
+WRAPPER_KEYS = ("plan", "data", "result")
+logger = logging.getLogger(__name__)
 RETRY_MAX_TOKENS = 16384
 RETRY_INSTRUCTION = "直接输出 JSON 结果，不要输出推理过程，不要解释"
 
@@ -774,7 +781,12 @@ def _post_chat(
     return data, latency_ms
 
 
-def _extract_json(text: str) -> dict:
+def _extract_json(text: str) -> tuple[dict, str | None]:
+    """提取 JSON，兼容模型返回顶层数组或 {plan/data/result} 包裹。
+
+    返回 (payload, fallback)：fallback 为 None 表示标准对象，
+    bare_array / wrapped 表示走了容错分支。
+    """
     content = (text or "").strip()
     if content.startswith("```"):
         lines = content.splitlines()
@@ -783,17 +795,51 @@ def _extract_json(text: str) -> dict:
         if lines and lines[-1].strip().startswith("```"):
             lines = lines[:-1]
         content = "\n".join(lines).strip()
-    start = content.find("{")
-    end = content.rfind("}")
-    if start < 0 or end <= start:
-        raise AgentInvalidResponse(f"模型返回不合规：未找到 JSON 对象（{text[:200]}）")
-    try:
-        parsed = json.loads(content[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise AgentInvalidResponse(f"模型返回不合规：JSON 解析失败（{exc}）")
-    if not isinstance(parsed, dict):
-        raise AgentInvalidResponse("模型返回不合规：顶层不是 JSON 对象")
-    return parsed
+    offsets = sorted({pos for pos in (content.find("{"), content.find("[")) if pos >= 0})
+    if not offsets:
+        raise AgentInvalidResponse(f"模型返回不合规：未找到 JSON（{text[:200]}）")
+    decoder = json.JSONDecoder()
+    first = None
+    last_error = None
+    for pos in offsets:
+        try:
+            first, _ = decoder.raw_decode(content[pos:])
+            break
+        except json.JSONDecodeError as exc:
+            last_error = exc
+    if first is None:
+        raise AgentInvalidResponse(f"模型返回不合规：JSON 解析失败（{last_error}）")
+    if isinstance(first, list):
+        for candidate in first:
+            if isinstance(candidate, dict) and isinstance(candidate.get("layers"), list):
+                logger.warning(
+                    "Agent 返回数组包裹的对象，按 wrapped 容错解析（%d 层）",
+                    len(candidate["layers"]),
+                )
+                return candidate, "wrapped"
+        logger.warning("Agent 返回顶层数组，按 bare_array 容错解析（%d 层）", len(first))
+        return {"layers": first}, "bare_array"
+    if not isinstance(first, dict):
+        raise AgentInvalidResponse("模型返回不合规：顶层不是 JSON 对象或数组")
+    if isinstance(first.get("layers"), list):
+        return first, None
+    for key in WRAPPER_KEYS:
+        value = first.get(key)
+        if isinstance(value, list):
+            merged = {k: v for k, v in first.items() if k != key}
+            merged["layers"] = value
+            logger.warning("Agent 返回 %s 包裹的数组，按 wrapped 容错解析（%d 层）", key, len(value))
+            return merged, "wrapped"
+        if isinstance(value, dict) and isinstance(value.get("layers"), list):
+            merged = {k: v for k, v in first.items() if k != key}
+            merged.update(value)
+            logger.warning(
+                "Agent 返回 %s 包裹的对象，按 wrapped 容错解析（%d 层）",
+                key,
+                len(value["layers"]),
+            )
+            return merged, "wrapped"
+    raise AgentInvalidResponse("模型返回不合规：缺少 layers 数组")
 
 
 def _number(value, label: str) -> float:
@@ -805,48 +851,30 @@ def _number(value, label: str) -> float:
         raise AgentInvalidResponse(f"模型返回不合规：{label} 不是数字")
 
 
+def _derive_total_time(layers: list[dict]) -> float:
+    """按现有时间模型累加：低层固定耗时 + 每层次数耗时。"""
+    total = float(BASE_LOW_LAYER_MINUTES)
+    for item in layers:
+        attempts = ATTEMPTS_VALUE[item["attempts"]]
+        total += float(layer_time_minutes_map(item["layer"])[attempts])
+    return round(total, 2)
+
+
 def _parse_agent_output(text: str) -> dict:
-    parsed = _extract_json(text)
-    required = ("top_layer", "total_talismans", "total_time_minutes", "failures_used", "reason")
-    missing = [k for k in required if k not in parsed]
-    if missing:
-        raise AgentInvalidResponse(f"模型返回不合规：缺少字段 {', '.join(missing)}")
-
-    top_layer = _number(parsed["top_layer"], "top_layer")
-    total_talismans = _number(parsed["total_talismans"], "total_talismans")
-    total_time = _number(parsed["total_time_minutes"], "total_time_minutes")
-    failures = _number(parsed["failures_used"], "failures_used")
-    reason = str(parsed.get("reason") or "").strip()
-    if not reason:
-        raise AgentInvalidResponse("模型返回不合规：reason 为空")
-
-    if top_layer != int(top_layer) or not (app_settings.ABYSS_LAYER_MIN <= top_layer <= FORECAST_MAX_LAYER):
-        raise AgentInvalidResponse(
-            f"模型返回不合规：top_layer 必须是 {app_settings.ABYSS_LAYER_MIN}-{FORECAST_MAX_LAYER} 的整数"
-        )
-    if total_talismans != int(total_talismans) or not (0 <= total_talismans <= 100):
-        raise AgentInvalidResponse("模型返回不合规：total_talismans 必须是 0-100 的整数")
-    if not (0 <= total_time <= MAX_TOTAL_MINUTES):
-        raise AgentInvalidResponse(f"模型返回不合规：total_time_minutes 必须在 0-{MAX_TOTAL_MINUTES:g}")
-    if not (0 <= failures <= DEFAULT_MAX_FAILURES):
-        raise AgentInvalidResponse(f"模型返回不合规：failures_used 必须在 0-{DEFAULT_MAX_FAILURES:g}")
-
+    parsed, fallback = _extract_json(text)
     raw_layers = parsed.get("layers")
     if not isinstance(raw_layers, list):
         raise AgentInvalidResponse("模型返回不合规：缺少 layers 数组")
-    expected_layers = list(range(int(app_settings.ABYSS_LAYER_MIN), int(top_layer) + 1))
-    if len(raw_layers) != len(expected_layers):
-        raise AgentInvalidResponse(
-            f"模型返回不合规：layers 应为 {len(expected_layers)} 层（{expected_layers[0]}-{int(top_layer)}），实际 {len(raw_layers)} 层"
-        )
+
+    derived_fields: list[str] = []
     layers = []
     seen = set()
     for item in raw_layers:
         if not isinstance(item, dict):
             raise AgentInvalidResponse("模型返回不合规：layers 元素必须是对象")
         layer = _number(item.get("layer"), "layers.layer")
-        if layer != int(layer) or int(layer) not in expected_layers:
-            raise AgentInvalidResponse(f"模型返回不合规：layers 层号 {item.get('layer')} 不在 {expected_layers[0]}-{int(top_layer)}")
+        if layer != int(layer):
+            raise AgentInvalidResponse("模型返回不合规：layers 层号必须是整数")
         layer = int(layer)
         if layer in seen:
             raise AgentInvalidResponse(f"模型返回不合规：layers 层号 {layer} 重复")
@@ -859,9 +887,13 @@ def _parse_agent_output(text: str) -> dict:
         talismans = _number(item.get("talismans"), f"第 {layer} 层 talismans")
         if talismans != int(talismans) or not (0 <= talismans <= 100):
             raise AgentInvalidResponse(f"模型返回不合规：第 {layer} 层 talismans 必须是 0-100 的整数")
-        hp_remaining = _number(item.get("hp_remaining"), f"第 {layer} 层 hp_remaining")
-        if hp_remaining < 0:
-            raise AgentInvalidResponse(f"模型返回不合规：第 {layer} 层 hp_remaining 不能为负")
+        raw_hp = item.get("hp_remaining")
+        if raw_hp is None and fallback:
+            hp_remaining = 0.0
+        else:
+            hp_remaining = _number(raw_hp, f"第 {layer} 层 hp_remaining")
+            if hp_remaining < 0:
+                raise AgentInvalidResponse(f"模型返回不合规：第 {layer} 层 hp_remaining 不能为负")
         layers.append(
             {
                 "layer": layer,
@@ -872,13 +904,79 @@ def _parse_agent_output(text: str) -> dict:
             }
         )
     layers.sort(key=lambda x: x["layer"])
+    if not layers:
+        raise AgentInvalidResponse("模型返回不合规：layers 为空")
+
+    # top_layer：缺失时按数组最大层号推断
+    if fallback and parsed.get("top_layer") is None:
+        top_layer = float(max(seen))
+        derived_fields.append("top_layer")
+    elif parsed.get("top_layer") is None:
+        raise AgentInvalidResponse("模型返回不合规：缺少字段 top_layer")
+    else:
+        top_layer = _number(parsed["top_layer"], "top_layer")
+    if top_layer != int(top_layer) or not (app_settings.ABYSS_LAYER_MIN <= top_layer <= FORECAST_MAX_LAYER):
+        raise AgentInvalidResponse(
+            f"模型返回不合规：top_layer 必须是 {app_settings.ABYSS_LAYER_MIN}-{FORECAST_MAX_LAYER} 的整数"
+        )
+    top_layer = int(top_layer)
+
+    expected_layers = list(range(int(app_settings.ABYSS_LAYER_MIN), top_layer + 1))
+    if len(layers) != len(expected_layers):
+        raise AgentInvalidResponse(
+            f"模型返回不合规：layers 应为 {len(expected_layers)} 层（{expected_layers[0]}-{top_layer}），实际 {len(layers)} 层"
+        )
     if seen != set(expected_layers):
+        outside = sorted(seen - set(expected_layers))
+        if outside:
+            raise AgentInvalidResponse(
+                f"模型返回不合规：layers 层号 {outside[0]} 不在 {expected_layers[0]}-{top_layer}"
+            )
         raise AgentInvalidResponse("模型返回不合规：layers 未覆盖到 top_layer 的每一层")
 
     layers_sum = sum(layer["talismans"] for layer in layers)
 
+    # total_talismans：缺失时按逐层合计推断
+    if fallback and parsed.get("total_talismans") is None:
+        total_talismans = float(layers_sum)
+        derived_fields.append("total_talismans")
+    elif parsed.get("total_talismans") is None:
+        raise AgentInvalidResponse("模型返回不合规：缺少字段 total_talismans")
+    else:
+        total_talismans = _number(parsed["total_talismans"], "total_talismans")
+    if total_talismans != int(total_talismans) or not (0 <= total_talismans <= 100):
+        raise AgentInvalidResponse("模型返回不合规：total_talismans 必须是 0-100 的整数")
+
+    # total_time_minutes：缺失时按时间模型与打法推断
+    if fallback and parsed.get("total_time_minutes") is None:
+        total_time = _derive_total_time(layers)
+        derived_fields.append("total_time_minutes")
+    elif parsed.get("total_time_minutes") is None:
+        raise AgentInvalidResponse("模型返回不合规：缺少字段 total_time_minutes")
+    else:
+        total_time = _number(parsed["total_time_minutes"], "total_time_minutes")
+    if not (0 <= total_time <= MAX_TOTAL_MINUTES):
+        raise AgentInvalidResponse(f"模型返回不合规：total_time_minutes 必须在 0-{MAX_TOTAL_MINUTES:g}")
+
+    # failures_used：缺失时按打法换算累加
+    if fallback and parsed.get("failures_used") is None:
+        failures = sum(ATTEMPT_FAILURES[ATTEMPTS_VALUE[layer["attempts"]]] for layer in layers)
+        derived_fields.append("failures_used")
+    elif parsed.get("failures_used") is None:
+        raise AgentInvalidResponse("模型返回不合规：缺少字段 failures_used")
+    else:
+        failures = _number(parsed["failures_used"], "failures_used")
+    if not (0 <= failures <= DEFAULT_MAX_FAILURES):
+        raise AgentInvalidResponse(f"模型返回不合规：failures_used 必须在 0-{DEFAULT_MAX_FAILURES:g}")
+
+    reason = str(parsed.get("reason") or "").strip()
+    if not reason:
+        if not fallback:
+            raise AgentInvalidResponse("模型返回不合规：reason 为空")
+        derived_fields.append("reason")
+
     return {
-        "top_layer": int(top_layer),
+        "top_layer": top_layer,
         "total_talismans": int(total_talismans),
         "total_time_minutes": round(total_time, 2),
         "failures_used": round(failures, 2),
@@ -886,6 +984,8 @@ def _parse_agent_output(text: str) -> dict:
         "layers": layers,
         "talismans_sum": layers_sum,
         "talismans_diff": layers_sum - int(total_talismans),
+        "parse_fallback": fallback,
+        "derived_fields": derived_fields,
         "totals_corrected": False,
         "totals_original": None,
         "totals_corrected_from": None,
@@ -913,6 +1013,10 @@ def _diff(agent_value, rule_value):
 
 def _iso(value) -> str | None:
     return value.isoformat() if value else None
+
+
+def _field_list(value: str | None) -> list[str]:
+    return [item for item in (value or "").split(",") if item]
 
 
 def _prepare_context(
@@ -995,6 +1099,8 @@ def _mark_row_error(
     totals_corrected: bool = False,
     totals_original: int | None = None,
     totals_warning: str | None = None,
+    parse_fallback: str | None = None,
+    derived_fields: list[str] | None = None,
 ) -> None:
     try:
         db.rollback()
@@ -1020,6 +1126,8 @@ def _mark_row_error(
     row.totals_corrected = bool(totals_corrected)
     row.totals_original = totals_original
     row.totals_warning = totals_warning
+    row.parse_fallback = parse_fallback
+    row.derived_fields = ",".join(derived_fields or []) or None
     row.finished_at = datetime.now()
     db.commit()
 
@@ -1071,6 +1179,8 @@ def _task_payload(db: Session, row: AgentForecast | None) -> dict | None:
             "totals_original": row.totals_original,
             "totals_corrected_from": row.totals_original,
             "totals_warning": row.totals_warning,
+            "parse_fallback": row.parse_fallback,
+            "derived_fields": _field_list(row.derived_fields),
         }
     diff = None
     if result:
@@ -1116,6 +1226,8 @@ def _task_payload(db: Session, row: AgentForecast | None) -> dict | None:
         "totals_corrected": bool(row.totals_corrected),
         "totals_original": row.totals_original,
         "totals_warning": row.totals_warning,
+        "parse_fallback": row.parse_fallback,
+        "derived_fields": _field_list(row.derived_fields),
         "max_tokens": (model.params or {}).get("max_tokens") if model else None,
         "error_type": row.error_type,
         "error": row.error,
@@ -1192,6 +1304,8 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
     totals_corrected = False
     totals_original = None
     totals_warning = None
+    parse_fallback = None
+    derived_fields: list[str] = []
     try:
         row.status = "running"
         row.started_at = datetime.now()
@@ -1312,6 +1426,8 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
                 totals_original = original_total
                 totals_warning = parsed["totals_warning"]
 
+        parse_fallback = parsed.get("parse_fallback")
+        derived_fields = parsed.get("derived_fields") or []
         retry_count = retry_thinking + retry_consistency
 
         row.status = "success"
@@ -1333,6 +1449,8 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
         row.totals_corrected = totals_corrected
         row.totals_original = totals_original
         row.totals_warning = totals_warning
+        row.parse_fallback = parse_fallback
+        row.derived_fields = ",".join(derived_fields) or None
         row.finished_at = datetime.now()
         row.error_type = None
         row.error = None
@@ -1357,6 +1475,8 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
             totals_corrected=totals_corrected,
             totals_original=totals_original,
             totals_warning=totals_warning,
+            parse_fallback=parse_fallback,
+            derived_fields=derived_fields,
         )
         raise
 
@@ -1513,6 +1633,8 @@ def list_agent_history(db: Session, page: int = 1, page_size: int = 20) -> dict:
             "totals_corrected": bool(r.totals_corrected),
             "totals_original": r.totals_original,
             "totals_warning": r.totals_warning,
+            "parse_fallback": r.parse_fallback,
+            "derived_fields": _field_list(r.derived_fields),
             "status": r.status,
             "error_type": r.error_type,
             "error": r.error,

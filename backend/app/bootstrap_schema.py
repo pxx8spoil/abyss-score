@@ -76,6 +76,8 @@ _NEW_COLUMNS = {
         ("totals_corrected", "TINYINT(1) NOT NULL DEFAULT 0"),
         ("totals_original", "INT NULL"),
         ("totals_warning", "TEXT NULL"),
+        ("parse_fallback", "VARCHAR(16) NULL"),
+        ("derived_fields", "TEXT NULL"),
     ],
 }
 
