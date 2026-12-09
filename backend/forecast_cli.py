@@ -20,7 +20,7 @@ from app.core.database import SessionLocal
 from app.models.abyss_round import AbyssRound
 from app.models.round_layer_info import RoundLayerInfo
 from app.services.talisman_forecast import attributes, boss_matcher, sample_selection, season_strength
-from app.services.talisman_forecast.backtest import run_backtest
+from app.services.talisman_forecast.backtest import compare_level_schemes, run_backtest
 from app.services.talisman_forecast.constants import (
     DEFAULT_MAX_FAILURES,
     DEFAULT_PARTICIPANTS,
@@ -103,7 +103,20 @@ def cmd_seed(db, args) -> int:
 
 
 def cmd_backtest(db, args) -> int:
-    _print(run_backtest(db, high_cost_mode=args.high_cost_mode))
+    if getattr(args, "compare_levels", False):
+        _print(compare_level_schemes(db, high_cost_mode=args.high_cost_mode))
+        return 0
+    tier_config = None
+    if getattr(args, "level_scheme", None):
+        from app.services import attribute_config_service
+        tier_config = {
+            **attribute_config_service.get_config(db),
+            "level_scheme": args.level_scheme,
+            "fold_top2_enabled": args.level_scheme == "legacy" and bool(args.fold_top2),
+            "min_samples_per_tier": int(args.min_samples),
+        }
+    result = run_backtest(db, high_cost_mode=args.high_cost_mode, tier_config_override=tier_config)
+    _print(result)
     return 0
 
 
@@ -239,10 +252,10 @@ def cmd_selftest(db, args) -> int:
     if abs(est2[56]["d1_mid"] - 550.0) > 1e-6:
         errors.append(f"跨赛季 delta 未生效：{est2[56]['d1_mid']} != 550")
 
-    # 7) 复合属性拆分 / 强化后缀 / 3×top2 折算 top1
+    # 7) 复合属性拆分 / 强化后缀 / 分值制分级（旧折算默认关闭）
     a1 = attributes.normalize_attribute("雷+水+风")
-    if a1["canonical"] != "雷系+水系+风系" or a1["level"] != "top1" or a1["note"] != "3×top2 折算 top1":
-        errors.append(f"3×top2 折算 top1 异常：{a1}")
+    if a1["canonical"] != "雷系+水系+风系" or a1["level"] != "top2" or a1["note"] is not None:
+        errors.append(f"旧折算应默认关闭：{a1}")
     a2 = attributes.normalize_attribute("风系+愈战愈勇+忍术")
     if a2["level"] != "top1" or len(a2["components"]) != 3:
         errors.append(f"复合属性等级异常：{a2}")
@@ -252,6 +265,16 @@ def cmd_selftest(db, args) -> int:
     a4 = attributes.normalize_attribute("风系·强化 / 雷系强化版")
     if a4["canonical"] != "风系+雷系" or len(a4["unrecognized"]) != 0:
         errors.append(f"强化后缀变体归一异常：{a4}")
+    score_tier = {"level_scheme": "multi_tier"}
+    if attributes.normalize_attribute("愈战愈勇+忍术", tier=score_tier)["level"] != "top0":
+        errors.append("分值制：2 top1 应归 top0")
+    if attributes.normalize_attribute("愈战愈勇+忍术+雷系", tier=score_tier)["level"] != "top0":
+        errors.append("分值制：2 top1 + 1 top2 应归 top0")
+    if attributes.normalize_attribute("雷+水+风", tier=score_tier)["level"] != "top3":
+        errors.append("分值制：3 top2 应归 top3")
+    overflow = attributes.normalize_attribute("雷+水+风+火", tier=score_tier)
+    if not overflow["overflow"] or "超出上限" not in (overflow["overflow_message"] or ""):
+        errors.append(f"超过 3 个属性应返回 overflow：{overflow}")
 
     # 8) 总耗时硬约束：base 6 分钟 + 每层 5 分钟，60 分钟最多 10 层
     opts_time = {
@@ -281,6 +304,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("backtest", help="walk-forward 回测")
     p.add_argument("--high-cost-mode", choices=["prefer_attempts", "prefer_talisman"], default=None)
+    p.add_argument("--level-scheme", choices=["legacy", "multi_tier"], default=None)
+    p.add_argument("--fold-top2", action="store_true", help="legacy 方案下启用 3×top2 折算（默认关）")
+    p.add_argument("--min-samples", type=int, default=8, help="同等级最小样本数，默认 8")
+    p.add_argument("--compare-levels", action="store_true", help="旧方案 vs 分值制新方案对比")
     p.set_defaults(func=cmd_backtest)
 
     p = sub.add_parser("forecast", help="对指定轮次做推断")

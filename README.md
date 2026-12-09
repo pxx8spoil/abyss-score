@@ -387,6 +387,25 @@ sudo systemctl status abyss-score
 - 使用加权中位数聚合；有效样本量 `n_eff >= 4` 时停止继续补桶。
 - 小样本做收缩（`k = 5`）；同层没有样本时按相邻层或全局比例退化。
 - 跨赛季样本按赛季强度 delta 修正（当前默认 S17 = +10%）。
+- **候选样本等级必须与目标等级一致**。同等级全库可用样本少于 `min_samples_per_tier`（默认 8）时，按 rank 逐档放宽；放宽档数、实际使用的等级和样本数写入推断结果与警告，例如“同等级（top3）样本仅 0 条，已放宽 1 档匹配”。
+
+### 9.1.1 属性分级（分值制）
+
+属性解析后按组件数量计分：**1 个 top1 = 3 分，1 个 top2 = 1 分，其它 0 分**。游戏规则一队最多 3 个属性，分值上限 7。
+
+| 等级 | 分值区间 | 典型组合 |
+| --- | --- | --- |
+| top0 | ≥ 6 | 2 个 top1；或 2 top1 + 1 top2 |
+| top1 | 5 | 1 top1 + 2 top2 |
+| top2 | 4 | 1 top1 + 1 top2 |
+| top3 | 3 | 1 top1；或 3 个 top2 |
+| top4 | 2 | 2 个 top2 |
+| top5 | 1 | 1 个 top2 |
+| other | 0 | 只有其它属性或未识别 |
+
+分值权重、每档分值区间、档位名称与 rank 都在「属性配置」页可改；默认等级方案仍是 `legacy`，可按回测结论切换到 `multi_tier`（分值制）。旧的“3×top2 折算 top1”仅保留为 legacy 方案开关，默认关闭；3 个 top2 在分值制下自然落到 top3，与 1 个 top1 同档。历史 `abyss_rounds.attribute_level` 不做改写。
+
+解析超过 3 个属性时不静默截断，接口返回 `overflow=true` 与“检测到 N 个属性，超出上限 3 个”，前端试算和本周属性输入都会提示并阻止提交。
 
 ### 9.2 D1 反推
 
@@ -429,15 +448,21 @@ D1_per100 = D1 × 100 / N_history
 
 ### 9.5 回测表现
 
-当前使用按时间切分的四折回测（每折只用严格更早的样本，避免泄漏）：
+当前使用按时间切分的四折回测（每折只用严格更早的样本，避免泄漏）。新旧分级用同一批 fold 对比：
 
-| 指标 | 结果 |
-| --- | --- |
-| 最高层精确命中率 | 50.00% |
-| 最高层 ±1 命中率 | 75.00% |
-| 最高层 MAE | 2.00 层 |
-| 总符 WAPE | 4.40% |
-| 总符 MAE | 4.25 张 |
+| 指标 | 旧方案（legacy + 折算） | 新方案（分值制 7 档） |
+| --- | --- | --- |
+| fold 数 | 4 | 4 |
+| 最高层精确命中率 | 50.00% | 50.00% |
+| 最高层 ±1 命中率 | 75.00% | 75.00% |
+| 最高层 MAE | 2.00 层 | 2.00 层 |
+| 总符 WAPE | 4.15% | 4.92% |
+| 总符 MAE | 4.00 张 | 4.75 张 |
+| 次数判断准确率 | 77.19% | 77.19% |
+
+新方案每档样本量（全库周×层样本）：top0 18、top2 26、top3 17、top4 14、top5 34，**top1 为 0**。同等级最小样本数按 8 计算时，4 个 fold 全部发生放宽（放宽 1 档 38 层、放宽 4 档 38 层）。
+
+按预设闸门（±1 命中率下降 > 5pp，或关键等级样本 < 5 导致多数周放宽）判断，**新方案暂不替换默认值**，默认仍为 `legacy`；可在「属性配置」页切换 `multi_tier` 观察后续数据。历史属性组件数量分布：1 个 34 条、2 个 40 条、3 个 35 条，超过 3 个的原始写法 0 条。
 
 > 回测只有 4 折，且高层样本很少，以上结果**仅供参考**，不代表稳定线上精度。
 
@@ -450,6 +475,7 @@ D1_per100 = D1 × 100 / N_history
 | 本周推断 | `/admin/forecast` | 展示当前轮次最新推断结果，包括属性解析、最高层区间、总符/耗时/失败、置信度和逐层摘要；可手动重跑 |
 | 逐层方案 | `/admin/forecast/layers` | 展示符数/失败/耗时预算余量，以及每层 1 / 1.5 / 2 次方案、所需补符和最终推荐 |
 | 规则配置 | `/admin/forecast/settings` | 修改资源预算、时间模型、最高层、高消耗模式、top2 折算、锁定期和解释器开关；带变更日志 |
+| 属性配置 | `/admin/forecast/attributes` | 维护 top1/top2 名单与别名、后缀规则、分值权重、分档区间、最小样本数；支持等级试算 |
 
 对应 CLI：
 
@@ -458,6 +484,8 @@ cd backend
 python forecast_cli.py check
 python forecast_cli.py seed
 python forecast_cli.py backtest --high-cost-mode prefer_talisman
+python forecast_cli.py backtest --compare-levels   # 旧方案 vs 分值制对比
+python forecast_cli.py backtest --level-scheme multi_tier --min-samples 8
 python forecast_cli.py forecast --round-id <round-id> --element <属性>
 python forecast_cli.py outcome --round-id <round-id>
 python forecast_cli.py selftest
