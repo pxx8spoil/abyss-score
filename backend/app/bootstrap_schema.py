@@ -25,6 +25,8 @@ LOCK_TIMEOUT_SECONDS = 30
 # 老库补列（MySQL）；新库由 create_all 直接建全
 _NEW_COLUMNS = {
     "forecast_settings": [
+        ("target_deaths", "FLOAT NOT NULL DEFAULT 4"),
+        ("reserve_last_attempt_time", "FLOAT NOT NULL DEFAULT 2.5"),
         ("lock_enabled", "TINYINT(1) NOT NULL DEFAULT 1"),
         ("lock_weekday", "INT NOT NULL DEFAULT 4"),
         ("lock_hour", "INT NOT NULL DEFAULT 21"),

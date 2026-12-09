@@ -15,7 +15,9 @@ from app.models.forecast_settings import ForecastSettings, ForecastSettingsLog
 from app.services.talisman_forecast.constants import (
     DEFAULT_MAX_FAILURES,
     DEFAULT_PARTICIPANTS,
+    DEFAULT_RESERVE_LAST_ATTEMPT_TIME,
     DEFAULT_TALISMANS_PER_PERSON,
+    DEFAULT_TARGET_DEATHS,
     FIRST_N_ROUNDS_EXCLUDED,
     FORECAST_MAX_LAYER,
     LOW_LAYER_MINUTES,
@@ -29,7 +31,9 @@ DEFAULTS: dict = {
     "weekly_talisman_budget": DEFAULT_PARTICIPANTS * DEFAULT_TALISMANS_PER_PERSON,
     "talismans_per_person": DEFAULT_TALISMANS_PER_PERSON,
     "max_failures": float(DEFAULT_MAX_FAILURES),
+    "target_deaths": float(DEFAULT_TARGET_DEATHS),
     "max_total_minutes": float(MAX_TOTAL_MINUTES),
+    "reserve_last_attempt_time": float(DEFAULT_RESERVE_LAST_ATTEMPT_TIME),
     "low_layer_start": int(LOW_LAYER_START),
     "low_layer_minutes": float(LOW_LAYER_MINUTES),
     "deep_layer_minutes": float(TIME_MINUTES[1.0]),
@@ -57,7 +61,9 @@ _NUMERIC_RULES = {
     "weekly_talisman_budget": (int, 1, 100000, "整周符预算"),
     "talismans_per_person": (int, 1, 10, "每人每周符数上限"),
     "max_failures": (float, 0, 100, "失败次数上限"),
+    "target_deaths": (float, 0, 100, "目标失败次数"),
     "max_total_minutes": (float, 1, 1440, "总时长上限（分钟）"),
+    "reserve_last_attempt_time": (float, 0, 1440, "最后进场预留时间（分钟）"),
     "low_layer_start": (int, 1, 100, "低层区间起点"),
     "low_layer_minutes": (float, 0, 60, "低层每层耗时"),
     "deep_layer_minutes": (float, 0, 120, "深层单次耗时"),
@@ -172,6 +178,12 @@ def update_settings(db: Session, payload: dict, changed_by: str = "admin") -> di
         if end <= start:
             db.rollback()
             raise ValueError("锁定期结束时间必须晚于开始时间（同一周内）")
+        if float(row.target_deaths) > float(row.max_failures):
+            db.rollback()
+            raise ValueError("目标失败次数不能超过失败次数上限")
+        if float(row.reserve_last_attempt_time) >= float(row.max_total_minutes):
+            db.rollback()
+            raise ValueError("最后进场预留时间必须小于总时长上限")
         row.updated_by = (changed_by or "admin").strip()[:64]
         row.updated_at = datetime.now()
         db.add(ForecastSettingsLog(

@@ -20,7 +20,11 @@ from app.core.database import SessionLocal
 from app.models.abyss_round import AbyssRound
 from app.models.round_layer_info import RoundLayerInfo
 from app.services.talisman_forecast import attributes, boss_matcher, sample_selection, season_strength
-from app.services.talisman_forecast.backtest import compare_level_schemes, run_backtest
+from app.services.talisman_forecast.backtest import (
+    compare_level_schemes,
+    compare_objectives,
+    run_backtest,
+)
 from app.services.talisman_forecast.constants import (
     DEFAULT_MAX_FAILURES,
     DEFAULT_PARTICIPANTS,
@@ -106,6 +110,9 @@ def cmd_backtest(db, args) -> int:
     if getattr(args, "compare_levels", False):
         _print(compare_level_schemes(db, high_cost_mode=args.high_cost_mode))
         return 0
+    if getattr(args, "compare_objectives", False):
+        _print(compare_objectives(db, high_cost_mode=args.high_cost_mode))
+        return 0
     tier_config = None
     if getattr(args, "level_scheme", None):
         from app.services import attribute_config_service
@@ -116,7 +123,12 @@ def cmd_backtest(db, args) -> int:
             "min_samples_per_tier": int(args.min_samples),
             "level_window_default": int(args.level_window),
         }
-    result = run_backtest(db, high_cost_mode=args.high_cost_mode, tier_config_override=tier_config)
+    result = run_backtest(
+        db,
+        high_cost_mode=args.high_cost_mode,
+        tier_config_override=tier_config,
+        objective=getattr(args, "objective", "deaths_target"),
+    )
     _print(result)
     return 0
 
@@ -139,6 +151,7 @@ def cmd_forecast(db, args) -> int:
         max_failures=args.failures,
         high_cost_mode=args.high_cost_mode,
         persist=not args.no_persist,
+        objective=getattr(args, "objective", "deaths_target"),
     )
     _print(result)
     return 0
@@ -288,6 +301,47 @@ def cmd_selftest(db, args) -> int:
     if sol_time["top_layer"] != 65 or abs(sol_time["total_time_minutes"] - 56.0) > 1e-6:
         errors.append(f"总耗时约束异常：{sol_time['top_layer']} / {sol_time['total_time_minutes']}")
 
+    # 9) 新目标：最高层相同，优先把失败次数贴近 4（四层各打 2 次 = 4 次）
+    free_opts = {
+        layer: layer_option_rows(1_000.0, 100.0, 1_000.0, 100)
+        for layer in range(56, 60)
+    }
+    sol_target = solve_week(
+        free_opts, 100, 5, max_total_minutes=60, target_deaths=4, reserve_minutes=2.5
+    )
+    if sol_target["top_layer"] != 59 or abs(sol_target["deaths_used"] - 4.0) > 1e-9:
+        errors.append(
+            f"贴近 4 次目标异常：{sol_target['top_layer']} 层 / {sol_target['deaths_used']} 次"
+        )
+    if abs(sol_target["total_time_minutes"] - 20.0) > 1e-6:
+        errors.append(f"贴近 4 次目标耗时异常：{sol_target['total_time_minutes']}")
+
+    # 10) 4 次必超时则退 3 次：59 层打 2 次需 20 分钟，上限 18 分钟只能安排 3 次
+    mixed_opts = {
+        56: layer_option_rows(1_000.0, 100.0, 1_000.0, 100),
+        57: layer_option_rows(1_000.0, 100.0, 1_000.0, 100),
+        58: layer_option_rows(1_000.0, 100.0, 1_000.0, 100),
+        59: layer_option_rows(1_000.0, 10.0, 600.0, 100),
+    }
+    sol_fallback = solve_week(
+        mixed_opts, 100, 5, max_total_minutes=18, target_deaths=4
+    )
+    if sol_fallback["top_layer"] != 59 or abs(sol_fallback["deaths_used"] - 3.0) > 1e-9:
+        errors.append(
+            f"时间约束回退 3 次异常：{sol_fallback['top_layer']} 层 / "
+            f"{sol_fallback['deaths_used']} 次"
+        )
+
+    # 11) 预留最后进场时间：上限 20 分钟时 4 次可行；预留 2.5 分钟后只剩 17.5 分钟
+    sol_room = solve_week(mixed_opts, 100, 5, max_total_minutes=20, target_deaths=4)
+    if abs(sol_room["deaths_used"] - 4.0) > 1e-9:
+        errors.append(f"无预留时应安排 4 次，实际 {sol_room['deaths_used']}")
+    sol_reserve = solve_week(
+        mixed_opts, 100, 5, max_total_minutes=20, target_deaths=4, reserve_minutes=2.5
+    )
+    if abs(sol_reserve["deaths_used"] - 3.0) > 1e-9:
+        errors.append(f"预留后应回退 3 次，实际 {sol_reserve['deaths_used']}")
+
     if errors:
         _print({"selftest": "FAILED", "errors": errors})
         return 1
@@ -314,6 +368,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="分值制样本池窗口（目标档 ±N，0=严格同档），默认 1")
     p.add_argument("--compare-levels", action="store_true",
                    help="A 严格同档 / B ±1 档 / C 旧方案 三套对比")
+    p.add_argument("--compare-objectives", action="store_true",
+                   help="对比新目标（贴近 4 次失败）与旧目标（耗时优先）")
+    p.add_argument("--objective", choices=["deaths_target", "legacy"], default="deaths_target",
+                   help="目标函数：deaths_target=贴近 4 次失败（默认）；legacy=旧目标")
     p.set_defaults(func=cmd_backtest)
 
     p = sub.add_parser("forecast", help="对指定轮次做推断")
@@ -323,6 +381,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--talismans", type=int, default=None)
     p.add_argument("--failures", type=float, default=None)
     p.add_argument("--high-cost-mode", choices=["prefer_attempts", "prefer_talisman"], default=None)
+    p.add_argument("--objective", choices=["deaths_target", "legacy"], default="deaths_target",
+                   help="deaths_target=贴近 4 次失败（默认）；legacy=旧目标")
     p.add_argument("--no-persist", action="store_true")
     p.set_defaults(func=cmd_forecast)
 

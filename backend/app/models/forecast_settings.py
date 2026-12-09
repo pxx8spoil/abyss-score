@@ -18,9 +18,11 @@ class ForecastSettings(Base):
     weekly_talisman_budget: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
     talismans_per_person: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     max_failures: Mapped[float] = mapped_column(Float, nullable=False, default=5.0)
+    target_deaths: Mapped[float] = mapped_column(Float, nullable=False, default=4.0)
 
     # 时间模型
     max_total_minutes: Mapped[float] = mapped_column(Float, nullable=False, default=60.0)
+    reserve_last_attempt_time: Mapped[float] = mapped_column(Float, nullable=False, default=2.5)
     low_layer_start: Mapped[int] = mapped_column(Integer, nullable=False, default=50)
     low_layer_minutes: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
     deep_layer_minutes: Mapped[float] = mapped_column(Float, nullable=False, default=2.5)

@@ -10,6 +10,8 @@ FORECAST_LAYERS = [l for l in LAYERS if l <= FORECAST_MAX_LAYER]
 DEFAULT_PARTICIPANTS = 100
 DEFAULT_TALISMANS_PER_PERSON = 1
 DEFAULT_MAX_FAILURES = 5
+# 目标：上限仍是 5 次，但希望用满 4 次、留 1 次不用
+DEFAULT_TARGET_DEATHS = 4
 
 # 时间模型：50-55 层每层 1 分钟；56 层起 1/1.5/2 次分别为 2.5/5/5 分钟
 LOW_LAYER_START = 50
@@ -20,6 +22,9 @@ MAX_TOTAL_MINUTES = 60.0
 # 次数 -> 耗时（分钟）/ 额外失败次数
 TIME_MINUTES = {1.0: 2.5, 1.5: 5.0, 2.0: 5.0}
 FAILURE_COUNT = {1.0: 0.0, 1.5: 0.5, 2.0: 1.0}
+
+# 最后进场预留：默认沿用 1 次挑战的耗时，保证第 5 次仍有时间进场
+DEFAULT_RESERVE_LAST_ATTEMPT_TIME = TIME_MINUTES[1.0]
 
 # 每赛季前 N 轮不参与参考
 FIRST_N_ROUNDS_EXCLUDED = 3

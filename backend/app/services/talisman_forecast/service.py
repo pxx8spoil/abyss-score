@@ -17,7 +17,9 @@ from app.services.talisman_forecast import attributes, boss_matcher, sample_sele
 from app.services.talisman_forecast.constants import (
     DEFAULT_MAX_FAILURES,
     DEFAULT_PARTICIPANTS,
+    DEFAULT_RESERVE_LAST_ATTEMPT_TIME,
     DEFAULT_TALISMANS_PER_PERSON,
+    DEFAULT_TARGET_DEATHS,
     LAYERS,
     RULE_VERSION,
     base_low_layer_minutes as _base_low_layer_minutes,
@@ -169,6 +171,7 @@ def compute_forecast(
     trigger: str = "auto",
     created_by: str | None = None,
     tier_config_override: dict | None = None,
+    objective: str = "deaths_target",
 ) -> dict:
     cfg = settings_override or forecast_settings_service.get_settings(db)
     high_cost_mode = (
@@ -176,6 +179,9 @@ def compute_forecast(
     ).strip().lower()
     if high_cost_mode not in {"prefer_attempts", "prefer_talisman"}:
         raise ValueError("high_cost_mode 只能是 prefer_attempts 或 prefer_talisman")
+    objective = (objective or "deaths_target").strip().lower()
+    if objective not in {"deaths_target", "legacy"}:
+        raise ValueError("objective 只能是 deaths_target 或 legacy")
 
     participants = int(participants) if participants is not None else DEFAULT_PARTICIPANTS
     talismans_per_person = (
@@ -187,6 +193,12 @@ def compute_forecast(
     time_settings = _time_minutes_map(cfg["deep_layer_minutes"], cfg["multi_attempt_minutes"])
     base_minutes = _base_low_layer_minutes(cfg["low_layer_start"], cfg["low_layer_minutes"])
     max_total_minutes = float(cfg["max_total_minutes"])
+    target_deaths = float(cfg.get("target_deaths", DEFAULT_TARGET_DEATHS))
+    reserve_minutes = float(
+        cfg.get("reserve_last_attempt_time", DEFAULT_RESERVE_LAST_ATTEMPT_TIME)
+    )
+    objective_target = target_deaths if objective == "deaths_target" else None
+    objective_reserve = reserve_minutes if objective == "deaths_target" else 0.0
     # 整周符预算同时受「总预算」和「每人上限 × 参战人数」约束
     weekly_budget = max(1, min(
         int(cfg["weekly_talisman_budget"]),
@@ -254,6 +266,16 @@ def compute_forecast(
     )
 
     warnings: list[str] = []
+    if objective_target is not None and objective_target > max_failures + 1e-9:
+        warnings.append(
+            f"目标失败次数 {objective_target:g} 高于上限 {max_failures:g}，已按上限处理"
+        )
+        objective_target = max_failures
+    if objective_reserve >= max_total_minutes:
+        warnings.append(
+            f"最后进场预留 {objective_reserve:g} 分钟不小于总时长上限 "
+            f"{max_total_minutes:g} 分钟，无法安排任何层"
+        )
     if delta_info["source"] == "carried_forward":
         warnings.append(f"目标赛季未配置 delta，已继承上一赛季：{delta_info['note']}")
     elif delta_info["source"] == "default_zero":
@@ -367,6 +389,8 @@ def compute_forecast(
             base_minutes=base_minutes,
             max_total_minutes=max_total_minutes,
             prefer_single_layers=prefer_single_layers,
+            target_deaths=objective_target,
+            reserve_minutes=objective_reserve,
         )
         for scenario, opts in scenario_options.items()
     }
@@ -385,6 +409,20 @@ def compute_forecast(
         low_top, high_top = high_top, low_top
 
     mid_plan = {p["layer"]: p for p in mid_sol["plan"]}
+
+    if objective_target is not None and point_top is not None:
+        deaths_used = float(mid_sol["deaths_used"])
+        target_now = float(mid_sol["deaths_target"])
+        if deaths_used < target_now - 1e-9:
+            warnings.append(
+                f"受符数/时间约束，本周只能安排 {deaths_used:g} 次失败"
+                f"（目标 {target_now:g} 次，已为最后进场预留 {objective_reserve:g} 分钟）"
+            )
+        elif deaths_used >= max_failures - 1e-9 and target_now < max_failures - 1e-9:
+            warnings.append(
+                f"为达到第 {point_top} 层已用满 {max_failures:g} 次失败"
+                f"（目标 {target_now:g} 次），没有保留失败余量"
+            )
 
     plan_rows = []
     for layer in forecast_layers:
@@ -442,7 +480,27 @@ def compute_forecast(
         }
         plan_rows.append(row)
 
-    _mark_fallbacks(plan_rows, N, max_total_minutes, base_minutes, high_cost_mode)
+    # 逐层累计失败次数，便于对照「目标 4 次」看进度
+    cumulative_deaths = 0.0
+    for row in plan_rows:
+        rec = row.get("recommended")
+        if not rec or objective_target is None:
+            row["deaths_used"] = None
+            row["deaths_target"] = objective_target
+            row["deaths_gap"] = None
+            continue
+        cumulative_deaths += float(rec["failure_cost"])
+        row["deaths_used"] = round(cumulative_deaths, 2)
+        row["deaths_target"] = objective_target
+        row["deaths_gap"] = round(abs(cumulative_deaths - objective_target), 2)
+
+    _mark_fallbacks(
+        plan_rows,
+        N,
+        max_total_minutes - objective_reserve,
+        base_minutes,
+        high_cost_mode,
+    )
 
     confidence, confidence_score = _overall_confidence(
         estimates, point_top, low_top, high_top, attribute_recognized, has_any_sample, forecast_layers
@@ -509,6 +567,9 @@ def compute_forecast(
             "total_time_minutes": mid_sol["total_time_minutes"],
             "total_time_range": [min(total_time_values), max(total_time_values)],
             "failures_used": mid_sol["failures_used"],
+            "deaths_used": mid_sol.get("deaths_used", mid_sol["failures_used"]),
+            "deaths_target": mid_sol.get("deaths_target"),
+            "deaths_gap": mid_sol.get("deaths_gap"),
             "confidence": confidence,
             "confidence_score": confidence_score,
             "n_eff": n_eff_avg,
@@ -519,6 +580,17 @@ def compute_forecast(
         "warnings": warnings,
         "rule_version": RULE_VERSION,
         "high_cost_mode": high_cost_mode,
+        "objective": {
+            "mode": objective,
+            "order": (
+                ["top_layer_max", "deaths_gap_min", "time_min", "talismans_min"]
+                if objective_target is not None
+                else ["top_layer_max", "time_min", "deaths_min", "talismans_min"]
+            ),
+            "target_deaths": objective_target,
+            "max_deaths": max_failures,
+            "reserve_last_attempt_time": objective_reserve,
+        },
         "level_relaxation": {
             "window_default": int(tier_config.get("level_window_default") or 0),
             "window_used": sorted({
@@ -554,8 +626,16 @@ def compute_forecast(
             "talismans_remaining": N - mid_sol["total_talismans"],
             "failures_used": mid_sol["failures_used"],
             "failures_remaining": round(max_failures - float(mid_sol["failures_used"]), 2),
+            "deaths_used": mid_sol.get("deaths_used", mid_sol["failures_used"]),
+            "deaths_target": mid_sol.get("deaths_target"),
+            "deaths_gap": mid_sol.get("deaths_gap"),
+            "reserve_last_attempt_time": objective_reserve,
+            "time_available_for_plan": round(max_total_minutes - objective_reserve, 2),
             "time_used": mid_sol["total_time_minutes"],
             "time_remaining": round(max_total_minutes - float(mid_sol["total_time_minutes"]), 2),
+            "time_remaining_after_reserve": round(
+                max_total_minutes - objective_reserve - float(mid_sol["total_time_minutes"]), 2
+            ),
         },
     }
 
@@ -902,7 +982,19 @@ def serialize_forecast_row(db: Session, row: TalismanForecast) -> dict:
     base_minutes = max(0.0, (settings.ABYSS_LAYER_MIN - low_start) * low_minutes)
     max_failures = float(snap.get("max_failures") or 5.0)
     max_total_minutes = float(snap.get("max_total_minutes") or 60.0)
+    target_value = budget.get("deaths_target")
+    if target_value is None:
+        target_value = snap.get("target_deaths")
+    if target_value is None:
+        target_value = DEFAULT_TARGET_DEATHS
+    target_deaths = float(target_value)
+    reserve_minutes = float(
+        budget.get("reserve_last_attempt_time")
+        if budget.get("reserve_last_attempt_time") is not None
+        else snap.get("reserve_last_attempt_time", DEFAULT_RESERVE_LAST_ATTEMPT_TIME)
+    )
     total_budget = int(snap.get("weekly_talisman_budget") or 100)
+    used_deaths = float(row.failures_used or 0)
     derived_budget = {
         "participants": DEFAULT_PARTICIPANTS,
         "talismans_per_person": int(snap.get("talismans_per_person") or 1),
@@ -921,8 +1013,16 @@ def serialize_forecast_row(db: Session, row: TalismanForecast) -> dict:
         "talismans_remaining": total_budget - int(row.total_talismans or 0),
         "failures_used": row.failures_used or 0,
         "failures_remaining": round(max_failures - float(row.failures_used or 0), 2),
+        "deaths_used": used_deaths,
+        "deaths_target": target_deaths,
+        "deaths_gap": round(abs(used_deaths - target_deaths), 2),
+        "reserve_last_attempt_time": reserve_minutes,
+        "time_available_for_plan": round(max_total_minutes - reserve_minutes, 2),
         "time_used": row.total_time_minutes or 0,
         "time_remaining": round(max_total_minutes - float(row.total_time_minutes or 0), 2),
+        "time_remaining_after_reserve": round(
+            max_total_minutes - reserve_minutes - float(row.total_time_minutes or 0), 2
+        ),
     }
     derived_budget.update(budget)
     budget = derived_budget
@@ -979,6 +1079,9 @@ def serialize_forecast_row(db: Session, row: TalismanForecast) -> dict:
             "total_time_minutes": row.total_time_minutes,
             "total_time_range": [min(time_values), max(time_values)] if time_values else None,
             "failures_used": row.failures_used,
+            "deaths_used": budget.get("deaths_used", used_deaths),
+            "deaths_target": budget.get("deaths_target", target_deaths),
+            "deaths_gap": budget.get("deaths_gap"),
             "confidence": row.confidence,
             "confidence_score": row.confidence_score,
             "n_eff": row.n_eff,

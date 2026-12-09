@@ -3,8 +3,15 @@
 口径（docs/talisman_forecast_agent_design.md 4.1 / 4.3）：
 - 1 次 2.5 分钟；1.5 / 2 次都是 5 分钟；
 - 1.5 次记 0.5 次失败，2 次记 1 次失败；
-- 全周符数共享 N 张，单层 q <= N；失败预算 5 次（10 个 0.5 单位）；
-- 目标：最高层 -> 最短耗时 -> 最少失败 -> 最少符。
+- 全周符数共享 N 张，单层 q <= N；失败次数硬上限 5 次（10 个 0.5 单位）；
+- 目标为字典序：
+  1) 最高层最大化；
+  2) 失败次数尽量贴近 target_deaths（默认 4），|deaths - target| 越小越好；
+     差距相同时优先少于 5 次，不把 5 次用满；
+  3) 总耗时最小（硬约束：总耗时 + reserve_minutes <= max_total_minutes，
+     为最后一次进场预留时间）；
+  4) 总符数最少。
+- target_deaths=None 时退回旧目标：最高层 -> 最短耗时 -> 最少失败 -> 最少符。
 """
 from __future__ import annotations
 
@@ -61,13 +68,23 @@ def layer_option_rows(
     return rows
 
 
-def _prune(options: list[dict]) -> list[dict]:
+def _prune(options: list[dict], keep_failure_variants: bool = False) -> list[dict]:
+    """去掉被支配方案。
+
+    keep_failure_variants=True 时（贴近目标失败次数的新目标），
+    不同失败次数的方案互不支配：失败次数本身是目标而非成本，
+    不能因为「耗时更短/失败更少」就把能凑近 4 次的方案删掉。
+    """
     feasible = [o for o in options if o["feasible"]]
     kept = []
     for opt in feasible:
         dominated = False
         for other in feasible:
             if other is opt:
+                continue
+            if keep_failure_variants and abs(
+                float(other["failure_cost"]) - float(opt["failure_cost"])
+            ) > 1e-9:
                 continue
             no_worse = (
                 other["talismans"] <= opt["talismans"]
@@ -98,21 +115,51 @@ def solve_week(
     base_minutes: float = 0.0,
     max_total_minutes: float | None = None,
     prefer_single_layers: set[int] | None = None,
+    target_deaths: float | None = None,
+    reserve_minutes: float = 0.0,
 ) -> dict:
     """在整周共享符数、失败预算与总耗时约束下求最优逐层方案。
 
     base_minutes 为 50-55 层固定低层耗时；总耗时包含这部分。
+    target_deaths 非空时启用新目标：最高层 -> 失败次数贴近目标 -> 最短耗时 -> 最少符。
+    reserve_minutes 为最后进场预留时间，硬约束为
+    「累计耗时 + reserve_minutes <= max_total_minutes」。
     prefer_single_layers 中的层优先用 1 次 + 补符；剩余符预算不够时回退到 1.5/2 次。
-    返回 {top_layer, total_talismans, total_time_minutes, failures_used, plan}。
+    返回 {top_layer, total_talismans, total_time_minutes, failures_used,
+    deaths_used, deaths_target, deaths_gap, plan}。
     """
     N = int(total_talismans)
     max_units = int(round(max_failures * 2))
+    max_failures = float(max_failures)
+    reserve_minutes = max(0.0, float(reserve_minutes or 0.0))
+    # 预留时间必须算在硬约束里，否则最后一次可能来不及进场
+    effective_cap = (
+        None if max_total_minutes is None else float(max_total_minutes) - reserve_minutes
+    )
+    effective_target = None
+    if target_deaths is not None:
+        effective_target = min(max(0.0, float(target_deaths)), max_failures)
+
+    def _state_key(used_f: int, time_used: float, used_t: int):
+        """字典序比较键；越小越优。"""
+        if effective_target is None:
+            # 旧目标：最短耗时 -> 最少失败 -> 最少符
+            return (time_used, used_f, used_t)
+        deaths = used_f * 0.5
+        gap = abs(deaths - effective_target)
+        # 差距相同时优先少于上限，避免把 5 次用满
+        at_cap = 1 if deaths >= max_failures - 1e-9 else 0
+        return (gap, at_cap, time_used, used_t)
+
     prefer_single_layers = prefer_single_layers or set()
     states: dict[tuple[int, int], tuple[float, tuple]] = {(0, 0): (float(base_minutes), ())}
     best_by_layer: dict[int, tuple[tuple[int, int], float, tuple]] = {}
 
     for layer in sorted(layer_options):
-        pruned = _prune(layer_options[layer])
+        pruned = _prune(
+            layer_options[layer],
+            keep_failure_variants=effective_target is not None,
+        )
         if not pruned:
             break
         new_states: dict[tuple[int, int], tuple[float, tuple]] = {}
@@ -135,7 +182,7 @@ def solve_week(
                 if nt > N or nf > max_units:
                     continue
                 total_time = time_so_far + float(opt["time_minutes"])
-                if max_total_minutes is not None and total_time > max_total_minutes + 1e-9:
+                if effective_cap is not None and total_time > effective_cap + 1e-9:
                     continue
                 key = (nt, nf)
                 previous = new_states.get(key)
@@ -146,7 +193,7 @@ def solve_week(
         states = new_states
         best_key, (best_time, best_path) = min(
             states.items(),
-            key=lambda kv: (kv[1][0], kv[0][1], kv[0][0]),
+            key=lambda kv: _state_key(kv[0][1], kv[1][0], kv[0][0]),
         )
         best_by_layer[layer] = (best_key, best_time, best_path)
 
@@ -156,11 +203,19 @@ def solve_week(
             "total_talismans": 0,
             "total_time_minutes": 0.0,
             "failures_used": 0.0,
+            "deaths_used": 0.0,
+            "deaths_target": effective_target,
+            "deaths_gap": (
+                abs(effective_target) if effective_target is not None else None
+            ),
+            "reserve_minutes": reserve_minutes,
+            "effective_max_total_minutes": effective_cap,
             "plan": [],
         }
 
     top = max(best_by_layer)
     key, time_minutes, path = best_by_layer[top]
+    deaths_used = key[1] * 0.5
     plan = []
     for layer, opt in path:
         plan.append({
@@ -174,6 +229,16 @@ def solve_week(
         "top_layer": top,
         "total_talismans": int(key[0]),
         "total_time_minutes": round(float(time_minutes), 2),
-        "failures_used": key[1] * 0.5,
+        "failures_used": deaths_used,
+        "deaths_used": deaths_used,
+        "deaths_target": effective_target,
+        "deaths_gap": (
+            round(abs(deaths_used - effective_target), 2)
+            if effective_target is not None else None
+        ),
+        "reserve_minutes": reserve_minutes,
+        "effective_max_total_minutes": (
+            None if effective_cap is None else round(effective_cap, 2)
+        ),
         "plan": plan,
     }

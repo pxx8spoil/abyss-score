@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.abyss_round import AbyssRound
 from app.models.round_layer_info import RoundLayerInfo
-from app.services import attribute_config_service
+from app.services import attribute_config_service, forecast_settings_service
 from app.services.talisman_forecast import attributes
 from app.services.talisman_forecast.constants import FIRST_N_ROUNDS_EXCLUDED
 from app.services.talisman_forecast.d1_reverse import get_round_sequences, reverse_all_samples
@@ -42,10 +42,17 @@ def run_backtest(
     high_cost_mode: str | None = None,
     tier_config_override: dict | None = None,
     samples_pool_override: list[dict] | None = None,
+    objective: str = "deaths_target",
 ) -> dict:
     high_cost_mode = (high_cost_mode or settings.HIGH_COST_MODE or "prefer_talisman").strip().lower()
     if high_cost_mode not in {"prefer_attempts", "prefer_talisman"}:
         raise ValueError("high_cost_mode 只能是 prefer_attempts 或 prefer_talisman")
+    objective = (objective or "deaths_target").strip().lower()
+    if objective not in {"deaths_target", "legacy"}:
+        raise ValueError("objective 只能是 deaths_target 或 legacy")
+    cfg = forecast_settings_service.get_settings(db)
+    max_total_minutes = float(cfg["max_total_minutes"])
+    reserve_minutes = float(cfg.get("reserve_last_attempt_time") or 0.0)
     rounds = (
         db.query(AbyssRound)
         .order_by(AbyssRound.round_date.asc(), AbyssRound.id.asc())
@@ -76,6 +83,10 @@ def run_backtest(
     total_plan_layers = 0
     sample_count_sum = 0
     sample_count_layers = 0
+    deaths_sum = 0.0
+    deaths_target_hits = 0
+    timeout_count = 0
+    last_attempt_miss_count = 0
 
     for rnd in rounds:
         meta = seq_map.get(rnd.id, {})
@@ -131,6 +142,7 @@ def run_backtest(
                 config_round_id=(prev.id if prev else 0),
                 high_cost_mode=high_cost_mode,
                 tier_config_override=tier_config,
+                objective=objective,
             )
         except Exception as exc:  # 单轮失败不阻断整体回测
             skipped.append({
@@ -202,6 +214,22 @@ def run_backtest(
             if abs(float(recommended["attempts"]) - float(actual_layer["times"])) <= 0.5:
                 attempt_correct += 1
 
+        pred_deaths = pred["prediction"].get("deaths_used")
+        pred_target = pred["prediction"].get("deaths_target")
+        pred_gap = pred["prediction"].get("deaths_gap")
+        pred_time = pred["prediction"]["total_time_minutes"]
+        if pred_deaths is not None:
+            deaths_sum += float(pred_deaths)
+        if pred_gap is not None and abs(float(pred_gap)) <= 1e-9:
+            deaths_target_hits += 1
+        time_plus_reserve = None
+        if pred_time is not None:
+            time_plus_reserve = float(pred_time) + reserve_minutes
+            if float(pred_time) > max_total_minutes + 1e-9:
+                timeout_count += 1
+            if time_plus_reserve > max_total_minutes + 1e-9:
+                last_attempt_miss_count += 1
+
         details.append({
             "round_id": rnd.id,
             "week_key": rnd.week_key,
@@ -221,7 +249,13 @@ def run_backtest(
             "pred_total_talismans": pred["prediction"]["total_talismans"],
             "actual_total_talismans": actual["total_talismans"],
             "pred_time_minutes": pred["prediction"]["total_time_minutes"],
+            "pred_time_plus_reserve": (
+                round(time_plus_reserve, 2) if time_plus_reserve is not None else None
+            ),
             "actual_time_minutes": actual["total_time_minutes"],
+            "pred_deaths_used": pred_deaths,
+            "pred_deaths_target": pred_target,
+            "pred_deaths_gap": pred_gap,
             "confidence": pred["prediction"]["confidence"],
             "n_eff": pred["prediction"]["n_eff"],
             "pred_top_range": [low_top, high_top],
@@ -241,6 +275,10 @@ def run_backtest(
             "attempt_accuracy": None,
             "attempt_layers_compared": 0,
             "time_mae_minutes": None,
+            "avg_failures_used": None,
+            "deaths_target_hit_rate": None,
+            "timeout_rate": None,
+            "last_attempt_miss_rate": None,
             "note": "N/A：没有满足条件的 fold",
         }
     else:
@@ -257,6 +295,10 @@ def run_backtest(
             "attempt_accuracy": round(attempt_correct / attempt_compared, 4) if attempt_compared else None,
             "attempt_layers_compared": attempt_compared,
             "time_mae_minutes": round(time_abs_error / time_compared, 3) if time_compared else None,
+            "avg_failures_used": round(deaths_sum / folds, 3),
+            "deaths_target_hit_rate": round(deaths_target_hits / folds, 4),
+            "timeout_rate": round(timeout_count / folds, 4),
+            "last_attempt_miss_rate": round(last_attempt_miss_count / folds, 4),
         }
 
     notes = []
@@ -277,6 +319,7 @@ def run_backtest(
         "details": details,
         "skipped": skipped,
         "notes": notes,
+        "objective": objective,
         "high_cost_mode": high_cost_mode,
         "level_scheme": attributes.level_scheme(tier_config),
         "sample_level_counts": dict(sorted(level_counts.items())),
@@ -300,6 +343,55 @@ def run_backtest(
             1 for r in all_samples
             if r.get("seq") is not None and int(r["seq"]) > FIRST_N_ROUNDS_EXCLUDED
         ),
+    }
+
+
+def compare_objectives(
+    db: Session,
+    high_cost_mode: str | None = None,
+    tier_config_override: dict | None = None,
+    samples_pool_override: list[dict] | None = None,
+) -> dict:
+    """同一批 fold 下对比新目标（贴近 4 次失败）与旧目标（最短耗时优先）。"""
+    new = run_backtest(
+        db,
+        high_cost_mode=high_cost_mode,
+        tier_config_override=tier_config_override,
+        samples_pool_override=samples_pool_override,
+        objective="deaths_target",
+    )
+    old = run_backtest(
+        db,
+        high_cost_mode=high_cost_mode,
+        tier_config_override=tier_config_override,
+        samples_pool_override=samples_pool_override,
+        objective="legacy",
+    )
+    old_by_round = {d["round_id"]: d for d in old["details"]}
+    folds = []
+    for d in new["details"]:
+        o = old_by_round.get(d["round_id"]) or {}
+        folds.append({
+            "round_id": d["round_id"],
+            "week_key": d["week_key"],
+            "seq": d["seq"],
+            "actual_top": d["actual_top_layer"],
+            "new_top": d["pred_top_layer"],
+            "old_top": o.get("pred_top_layer"),
+            "new_deaths": d.get("pred_deaths_used"),
+            "old_deaths": o.get("pred_deaths_used"),
+            "new_talismans": d.get("pred_total_talismans"),
+            "old_talismans": o.get("pred_total_talismans"),
+            "new_time": d.get("pred_time_minutes"),
+            "old_time": o.get("pred_time_minutes"),
+        })
+    return {
+        "folds": new["folds"],
+        "metrics": {
+            "deaths_target": new["metrics"],
+            "legacy": old["metrics"],
+        },
+        "fold_details": folds,
     }
 
 

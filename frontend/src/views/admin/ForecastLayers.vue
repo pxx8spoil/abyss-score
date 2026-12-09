@@ -79,6 +79,9 @@
             <template v-if="row.recommended">
               <div>{{ row.recommended.attempts }} 次</div>
               <div class="opt-meta">补 {{ row.recommended.talismans }} 符 / {{ row.recommended.time_minutes }} 分</div>
+              <div v-if="row.deaths_used !== null && row.deaths_used !== undefined" class="opt-meta">
+                累计失败 {{ row.deaths_used }} / {{ row.deaths_target }} 次
+              </div>
             </template>
             <span v-else class="muted">未纳入</span>
           </template>
@@ -141,15 +144,15 @@ const budgetCards = computed(() => {
     },
     {
       label: '失败次数',
-      value: `${fmt(b.failures_used)} / ${fmt(b.max_failures)}`,
-      percent: pct(b.failures_used, b.max_failures),
-      hint: `余 ${fmt(b.failures_remaining)} 次`,
+      value: `${fmt(b.deaths_used ?? b.failures_used)} / ${fmt(b.max_failures)}`,
+      percent: pct(b.deaths_used ?? b.failures_used, b.max_failures),
+      hint: `目标 ${fmt(b.deaths_target)} 次 · 差距 ${fmt(b.deaths_gap)} · 余 ${fmt(b.failures_remaining)} 次`,
     },
     {
       label: '总时长',
       value: `${fmt(b.time_used)} / ${fmt(b.max_total_minutes)} 分`,
       percent: pct(b.time_used, b.max_total_minutes),
-      hint: `余 ${fmt(b.time_remaining)} 分 · 低层固定 ${fmt(b.base_low_layer_minutes)} 分`,
+      hint: `余 ${fmt(b.time_remaining)} 分 · 最后进场预留 ${fmt(b.reserve_last_attempt_time)} 分 · 低层固定 ${fmt(b.base_low_layer_minutes)} 分`,
     },
   ]
 })

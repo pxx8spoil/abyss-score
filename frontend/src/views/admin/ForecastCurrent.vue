@@ -221,6 +221,14 @@
           <el-table-column label="额外失败" width="90" align="center">
             <template #default="{ row }">{{ row.recommended.failure_cost }} 次</template>
           </el-table-column>
+          <el-table-column label="累计失败 / 目标" width="130" align="center">
+            <template #default="{ row }">
+              <span v-if="row.deaths_used !== null && row.deaths_used !== undefined">
+                {{ row.deaths_used }} / {{ row.deaths_target }} 次
+              </span>
+              <span v-else>—</span>
+            </template>
+          </el-table-column>
           <el-table-column label="置信度" width="90" align="center">
             <template #default="{ row }">
               <el-tag :type="confidenceType(row.confidence)" size="small">{{ confidenceLabel(row.confidence) }}</el-tag>
@@ -350,12 +358,12 @@ const metrics = computed(() => {
     {
       label: '总耗时',
       value: `${fmt(p.total_time_minutes)} 分`,
-      hint: `区间 ${timeRange.length ? `${timeRange[0]} ~ ${timeRange[1]} 分` : '—'} / 上限 ${fmt(budget.max_total_minutes)} 分`,
+      hint: `区间 ${timeRange.length ? `${timeRange[0]} ~ ${timeRange[1]} 分` : '—'} / 上限 ${fmt(budget.max_total_minutes)} 分 · 最后进场预留 ${fmt(budget.reserve_last_attempt_time)} 分`,
     },
     {
       label: '失败次数',
-      value: fmt(p.failures_used),
-      hint: `上限 ${fmt(budget.max_failures)} 次`,
+      value: `${fmt(p.deaths_used ?? p.failures_used)} / ${fmt(p.deaths_target)}`,
+      hint: `目标 ${fmt(p.deaths_target)} 次 · 差距 ${fmt(p.deaths_gap)} · 上限 ${fmt(budget.max_failures)} 次`,
     },
     {
       label: '置信度',

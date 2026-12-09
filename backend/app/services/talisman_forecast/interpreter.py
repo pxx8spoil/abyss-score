@@ -31,6 +31,7 @@ class RuleInterpreter:
             f"规则推断：预计最高第 {top.get('point')} 层"
             f"（{top.get('low')}~{top.get('high')}），"
             f"总符 {prediction.get('total_talismans')}，"
+            f"失败 {prediction.get('deaths_used')}（目标 {prediction.get('deaths_target')}），"
             f"置信度 {prediction.get('confidence')}。"
         )
         return {"status": "skipped", "provider": self.name, "summary": summary}
