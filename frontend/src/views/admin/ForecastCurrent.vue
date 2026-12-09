@@ -27,6 +27,19 @@
       </el-alert>
 
       <el-alert
+        v-if="recomputed"
+        type="info"
+        :closable="false"
+        show-icon
+        class="block"
+        :title="recomputedNote"
+      >
+        <div>
+          该记录缺少当日配置快照，以下结果按当前规则临时计算，未写入新记录<span v-if="sourceRecordId">（原记录 #{{ sourceRecordId }}）</span>。
+        </div>
+      </el-alert>
+
+      <el-alert
         v-if="missing.length"
         type="warning"
         :closable="false"
@@ -62,7 +75,9 @@
           </el-descriptions-item>
           <el-descriptions-item label="高消耗模式">{{ forecast.high_cost_mode || '—' }}</el-descriptions-item>
           <el-descriptions-item label="规则版本">{{ forecast.rule_version || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="推断记录">#{{ forecast.forecast_id }}</el-descriptions-item>
+          <el-descriptions-item label="推断记录">
+            {{ recomputed ? `临时重算（原记录 #${sourceRecordId}）` : `#${forecast.forecast_id}` }}
+          </el-descriptions-item>
         </el-descriptions>
 
         <el-row :gutter="12" class="metrics">
@@ -147,6 +162,9 @@ const lastRun = computed(() => formatTime(forecast.value?.last_run_at))
 const locked = computed(() => !!data.value?.locked)
 const lock = computed(() => data.value?.lock || null)
 const lockMessage = computed(() => lock.value?.message || '本周已结束，等待真实数据比对')
+const recomputed = computed(() => !!data.value?.recomputed)
+const recomputedNote = computed(() => data.value?.recomputed_note || '按当前规则重算，非当日快照')
+const sourceRecordId = computed(() => data.value?.source_record_id || null)
 
 const summaryRows = computed(() =>
   (forecast.value?.plan || []).filter((r) => r.recommended && r.reachable)

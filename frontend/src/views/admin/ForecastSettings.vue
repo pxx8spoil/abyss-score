@@ -78,20 +78,29 @@
       </el-form>
 
       <h3>锁定期</h3>
+      <el-alert
+        :type="form.lock_enabled ? 'warning' : 'success'"
+        :closable="false"
+        show-icon
+        class="lock-summary"
+        :title="form.lock_enabled ? '锁定期已开启' : '锁定期已关闭'"
+      >
+        <div>{{ lockHint }}</div>
+      </el-alert>
       <el-form label-width="180px" class="form">
         <el-form-item label="启用锁定期">
-          <el-switch v-model="form.lock_enabled" />
-          <span class="tip">默认开启；关闭后任何时间都允许重跑推断</span>
+          <el-switch v-model="form.lock_enabled" active-text="开启" inactive-text="关闭" />
+          <span class="tip">保存后立即生效；关闭后任何时间都可以重新推断</span>
         </el-form-item>
         <el-form-item label="锁定星期">
-          <el-select v-model="form.lock_weekday" style="width: 160px">
+          <el-select v-model="form.lock_weekday" style="width: 160px" :disabled="!form.lock_enabled">
             <el-option v-for="(w, i) in weekdays" :key="i" :label="w" :value="i" />
           </el-select>
           <span class="tip">默认周五（0=周一）</span>
         </el-form-item>
         <el-form-item label="锁定时间">
-          <el-input-number v-model="form.lock_hour" :min="0" :max="23" /> : 
-          <el-input-number v-model="form.lock_minute" :min="0" :max="59" />
+          <el-input-number v-model="form.lock_hour" :min="0" :max="23" :disabled="!form.lock_enabled" /> : 
+          <el-input-number v-model="form.lock_minute" :min="0" :max="59" :disabled="!form.lock_enabled" />
           <span class="tip">默认 21:00；之后到下一轮切换前禁止新建推断</span>
         </el-form-item>
       </el-form>
@@ -124,7 +133,7 @@
 </template>
 
 <script setup>
-import { reactive, ref, onMounted } from 'vue'
+import { computed, reactive, ref, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { apiForecastSettings, apiUpdateForecastSettings } from '../../api'
 import { useIdentityStore } from '../../stores/identity'
@@ -154,6 +163,14 @@ const fields = {
 const groups = fields
 const maxLayerOptions = [74, 75]
 const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+
+const lockHint = computed(() => {
+  const weekday = weekdays[Number(form.lock_weekday)] || '周五'
+  const hh = String(form.lock_hour ?? 21).padStart(2, '0')
+  const mm = String(form.lock_minute ?? 0).padStart(2, '0')
+  if (!form.lock_enabled) return '当前已关闭：任何时间都可以重新推断，不受周次截止时间限制。'
+  return `开启后每${weekday} ${hh}:${mm} 到下周切换前禁止新建推断；关闭则随时可推。`
+})
 
 const LABELS = {
   weekly_talisman_budget: '整周符预算',
@@ -237,5 +254,6 @@ h3 { margin: 20px 0 10px; font-size: 15px; }
 .form { max-width: 760px; }
 .control { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
 .tip { color: #909399; font-size: 12px; }
+.lock-summary { max-width: 760px; margin-bottom: 12px; }
 .empty-tip { color: #909399; font-size: 13px; padding: 8px 0; }
 </style>

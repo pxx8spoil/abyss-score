@@ -22,6 +22,19 @@
         <div v-if="lock">截止时间：{{ formatTime(lock.lock_at) }}<span v-if="lock.next_round_at"> · 下一轮：{{ formatTime(lock.next_round_at) }}</span></div>
       </el-alert>
 
+      <el-alert
+        v-if="recomputed"
+        type="info"
+        :closable="false"
+        show-icon
+        class="lock-tip"
+        :title="recomputedNote"
+      >
+        <div>
+          该记录缺少当日配置快照，以下逐层方案按当前规则临时计算，未写入新记录<span v-if="sourceRecordId">（原记录 #{{ sourceRecordId }}）</span>。
+        </div>
+      </el-alert>
+
       <el-row :gutter="12" class="budget-row">
         <el-col v-for="b in budgetCards" :key="b.label" :xs="24" :sm="8">
           <div class="budget">
@@ -109,6 +122,9 @@ const lastRun = computed(() => formatTime(data.value?.last_run_at))
 const locked = computed(() => !!data.value?.locked)
 const lock = computed(() => data.value?.lock || null)
 const lockMessage = computed(() => lock.value?.message || '本周已结束，等待真实数据比对')
+const recomputed = computed(() => !!data.value?.recomputed)
+const recomputedNote = computed(() => data.value?.recomputed_note || '按当前规则重算，非当日快照')
+const sourceRecordId = computed(() => data.value?.source_record_id || null)
 
 const budgetCards = computed(() => {
   const b = budget.value

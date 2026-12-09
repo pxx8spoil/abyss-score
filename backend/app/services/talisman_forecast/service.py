@@ -757,35 +757,62 @@ def serialize_forecast_row(db: Session, row: TalismanForecast) -> dict:
 
 
 def get_current_forecast(db: Session, round_id: int | None = None) -> dict:
-    """本周推断结果：有落库记录用最新一条；没有且未锁定时现场跑一次。"""
+    """本周推断结果：有落库记录用最新一条；没有且未锁定时现场跑一次。
+
+    缺少当日配置快照的旧记录按当前规则临时重算展示，不写库、不新增记录，
+    因此锁定期内也能看到内容。
+    """
     rnd = resolve_current_round(db, round_id)
     cfg = forecast_settings_service.get_settings(db)
     lock = forecast_lock_status(db, rnd, cfg)
     row = latest_forecast_row(db, rnd.id)
-    stale = row is not None and not row.settings_snapshot and not (row.plan_json or {}).get("settings")
-    if row is None or stale:
-        if lock["locked"]:
+    if row is not None:
+        stale = not row.settings_snapshot and not (row.plan_json or {}).get("settings")
+        if stale:
+            result = compute_forecast(
+                db, rnd.id, persist=False, settings_override=cfg, trigger="auto"
+            )
             return {
                 "round": _round_info(db, rnd),
                 "generated": False,
-                "locked": True,
+                "locked": lock["locked"],
                 "lock": lock,
-                "forecast": None,
+                "forecast": result,
+                "recomputed": True,
+                "recomputed_note": "按当前规则重算，非当日快照",
+                "source_record_id": row.id,
             }
-        result = compute_forecast(db, rnd.id, persist=True, settings_override=cfg, trigger="auto")
         return {
             "round": _round_info(db, rnd),
-            "generated": True,
-            "locked": False,
+            "generated": False,
+            "locked": lock["locked"],
             "lock": lock,
-            "forecast": result,
+            "forecast": serialize_forecast_row(db, row),
+            "recomputed": False,
+            "recomputed_note": None,
+            "source_record_id": row.id,
         }
+    if lock["locked"]:
+        return {
+            "round": _round_info(db, rnd),
+            "generated": False,
+            "locked": True,
+            "lock": lock,
+            "forecast": None,
+            "recomputed": False,
+            "recomputed_note": None,
+            "source_record_id": None,
+        }
+    result = compute_forecast(db, rnd.id, persist=True, settings_override=cfg, trigger="auto")
     return {
         "round": _round_info(db, rnd),
-        "generated": False,
-        "locked": lock["locked"],
+        "generated": True,
+        "locked": False,
         "lock": lock,
-        "forecast": serialize_forecast_row(db, row),
+        "forecast": result,
+        "recomputed": False,
+        "recomputed_note": None,
+        "source_record_id": None,
     }
 
 
@@ -798,6 +825,9 @@ def get_current_layers(db: Session, round_id: int | None = None) -> dict:
         "generated": payload["generated"],
         "locked": payload.get("locked", False),
         "lock": payload.get("lock"),
+        "recomputed": payload.get("recomputed", False),
+        "recomputed_note": payload.get("recomputed_note"),
+        "source_record_id": payload.get("source_record_id"),
         "settings": forecast.get("settings") or forecast_settings_service.get_settings(db),
         "budget": forecast.get("budget") or {},
         "last_run_at": forecast.get("last_run_at"),
@@ -822,6 +852,9 @@ def run_forecast(db: Session, round_id: int | None = None, created_by: str | Non
         "locked": False,
         "lock": lock,
         "forecast": result,
+        "recomputed": False,
+        "recomputed_note": None,
+        "source_record_id": result.get("forecast_id"),
     }
 
 
