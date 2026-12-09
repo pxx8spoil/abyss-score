@@ -1,2 +1,395 @@
-# abyss-score
-personal project
+# abyss-score · 深渊成绩管理
+
+面向《忍者必须死 3》深渊家族的每周成绩、丢符记录与符数推断管理系统。
+
+## 1. 项目简介
+
+`abyss-score` 解决的是深渊家族每周手工作业的问题：官方战报是一张 xlsx，队长还要单独提交本队成员的丢符层数，管理员需要把两份数据对齐、去符重算、统计每周成绩，并判断下周大概要准备多少符。
+
+系统按周维护赛季与轮次，接收官方战报和队长填写的丢符表，计算去符后的有效伤害与名次，输出完整成绩、深渊表和后 15 名预警；同时基于历史数据反推每层满员伤害，给出本周最高层、逐层次数/补符方案和总符预估。
+
+使用角色分三类：
+
+| 角色 | 入口 | 主要用途 |
+| --- | --- | --- |
+| 管理员 | `/admin` | 成员/小队/赛季维护、战报与丢符表上传、成绩计算、丢符统计、符数推断 |
+| 队长 | `/admin` | 选择自己的小队号，填写本队成员丢符层数、查看成绩与深渊表 |
+| 队员 | `/member` | 公开查看本周成绩、深渊表和个人历史（隐藏丢符细节） |
+
+> 说明：系统没有完整的账号体系。管理端密码只用于前端身份校验，后端接口主要依靠网址保密；部署到公网前需要自行增加鉴权。
+
+## 2. 功能模块
+
+| 模块 | 前端入口 | 功能说明 |
+| --- | --- | --- |
+| 成员管理 | `/admin/roster` | 维护成员 UID、当前昵称、所属小队和队内序号；支持名单导入、名单同步、昵称确认、设置/取消队长 |
+| 小队管理 | `/admin/squads` | 维护 0–9 号小队及可选别名 |
+| 战报上传 | `/admin/upload` | 上传官方深渊战报 xlsx；按 UID 主匹配、昵称模糊匹配，未匹配成员可自动建为“未分配小队”，昵称不一致会标记待确认 |
+| 丢符层数填写 | `/admin/loss` | 按轮次逐人填写丢符层数，`0` 表示未丢符；支持队长按小队提交，也支持 xlsx 导入 |
+| 丢符统计 | `/admin/loss-stats` | 生成“小队 × 56–75 层”的丢符人数矩阵和合计行，展示各层 Boss、血量、挑战次数；支持 CSV / PNG 导出 |
+| 完整成绩 | `/admin/full` | 查看去符后的有效伤害、去符名次、名次变化等完整成绩 |
+| 深渊表 | `/admin/table`、`/table` | 管理端显示完整深渊表，队员端为公开版（隐藏丢符细节）；按小队分块并展示平均排名，支持图片 / CSV 导出 |
+| 后 15 名预警 | `/admin/bottom15` | 按轮次标出成绩后 N 名（默认 15，可通过环境变量调整），用于劝退/帮扶预警 |
+| 符数推断 · 本周 | `/admin/forecast` | 查看当前轮次的最高层、总符数、总耗时、失败次数及置信度 |
+| 符数推断 · 逐层方案 | `/admin/forecast/layers` | 查看每层的 1 / 1.5 / 2 次方案、所需补符、耗时和最终推荐 |
+| 符数推断 · 规则配置 | `/admin/forecast/settings` | 修改符预算、失败上限、总时长、最高层、高消耗策略等规则，并保留变更日志 |
+
+后端另外提供 CLI：
+
+```bash
+cd backend
+python forecast_cli.py check      # 数据体检
+python forecast_cli.py backtest   # 四折回测
+python forecast_cli.py forecast --round-id <round-id>
+python forecast_cli.py selftest
+```
+
+## 3. 技术栈与版本
+
+以下为当前开发环境实测版本；`requirements.txt` / `package.json` 中使用的是版本下限或区间约束。
+
+### 后端
+
+| 组件 | 版本 |
+| --- | --- |
+| Python | 3.14.6 |
+| FastAPI | 0.141.1 |
+| SQLAlchemy | 2.0.51 |
+| Alembic | 1.20.0 |
+| PyMySQL | 2.2.8 |
+| Uvicorn | 0.40.0 |
+| Pydantic | 2.13.4 |
+| pandas | 3.0.3 |
+| MySQL | 8.0.46 |
+| openpyxl | >= 3.1 |
+| Pillow | >= 10.0 |
+
+### 前端
+
+| 组件 | 版本 |
+| --- | --- |
+| Node.js | 24.19.0 |
+| npm | 11.17.0 |
+| Vue | 3.5.43 |
+| Vue Router | 4.6.4 |
+| Pinia | 2.3.1 |
+| Element Plus | 2.14.6 |
+| Vite | 5.4.21 |
+| @vitejs/plugin-vue | 5.2.4 |
+| axios | 1.20.0 |
+
+## 4. 目录结构
+
+```text
+abyss-score/
+├── backend/
+│   ├── app/
+│   │   ├── api/routers/          # admin / common / member 三组接口
+│   │   ├── core/                 # 配置读取、数据库连接
+│   │   ├── models/               # SQLAlchemy ORM 模型
+│   │   ├── schemas/              # Pydantic 请求/响应模型
+│   │   └── services/             # 战报解析、成绩计算、丢符统计、符数推断等业务逻辑
+│   ├── alembic/                  # 数据库迁移
+│   ├── init_db.py                # 首次建库、建表、灌入初始数据
+│   ├── forecast_cli.py           # 符数推断命令行
+│   └── requirements.txt
+├── frontend/
+│   ├── src/
+│   │   ├── views/admin/          # 管理端页面
+│   │   ├── views/member/         # 队员端页面
+│   │   ├── layouts/              # 管理端 / 队员端布局
+│   │   ├── router/               # 前端路由与身份守卫
+│   │   ├── stores/               # Pinia 状态
+│   │   └── api.js                # axios 接口封装
+│   ├── vite.config.js            # dev server 与 /api 代理
+│   └── package.json
+├── data/                         # 符伤害对照表等静态数据
+├── deploy/                       # nginx 配置示例
+├── docs/                         # 推断设计、回测报告、功能方案
+└── .env.example                  # 环境变量模板
+```
+
+## 5. 快速开始
+
+### 5.1 前置环境
+
+- Python 3.14.x
+- Node.js 24.x 与 npm 11.x
+- MySQL 8.0.x
+
+### 5.2 准备数据库
+
+使用具备建库权限的账号执行（密码用占位符替换）：
+
+```sql
+CREATE DATABASE abyss_score
+  DEFAULT CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+CREATE USER 'abyss'@'localhost' IDENTIFIED BY '<db-password>';
+GRANT ALL PRIVILEGES ON abyss_score.* TO 'abyss'@'localhost';
+FLUSH PRIVILEGES;
+```
+
+### 5.3 启动后端
+
+在项目根目录复制环境变量模板，并填写数据库信息：
+
+```powershell
+Copy-Item .env.example .env
+```
+
+安装依赖并初始化数据库：
+
+```powershell
+cd backend
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+
+# 首次使用：建库、建表，并灌入符伤害对照表和 0–9 号小队
+python init_db.py
+
+# init_db.py 已按当前模型建好全部表，将迁移版本对齐到最新
+alembic stamp head
+```
+
+已有的旧数据库升级时，使用迁移命令而不是 `stamp`：
+
+```powershell
+cd backend
+alembic upgrade head
+```
+
+启动 API 服务：
+
+```powershell
+cd backend
+uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+- 健康检查：`http://127.0.0.1:8000/health`
+- 接口文档：`http://127.0.0.1:8000/docs`
+- API 前缀：`/api/common/*`、`/api/admin/*`、`/api/member/*`
+
+### 5.4 启动前端
+
+```powershell
+cd frontend
+npm install
+npm run dev
+```
+
+- 开发地址：`http://127.0.0.1:5173`
+- Vite 已配置代理：前端 `/api` 请求转发到 `http://127.0.0.1:8000`（见 `frontend/vite.config.js`）
+- 管理端：`http://127.0.0.1:5173/admin`
+- 队员端：`http://127.0.0.1:5173/`
+
+## 6. 环境变量
+
+在项目根目录创建 `.env`（已被 `.gitignore` 忽略）。以下只列键名与占位值：
+
+```dotenv
+# 数据库
+ABYSS_DB_HOST=127.0.0.1
+ABYSS_DB_PORT=3306
+ABYSS_DB_USER=<db-user>
+ABYSS_DB_PASSWORD=<db-password>
+ABYSS_DB_NAME=abyss_score
+
+# 管理端密码（未配置时校验一律返回 false）
+ABYSS_ADMIN_PASSWORD=<admin-password>
+
+# 高消耗层策略：prefer_talisman | prefer_attempts
+ABYSS_HIGH_COST_MODE=prefer_talisman
+
+# Qwen / OpenAI 兼容网关（为后续解释能力预留，当前数值计算不依赖）
+QWEN_BASE_URL=https://<your-openai-compatible-gateway>/v1
+QWEN_API_KEY=<your-api-key>
+```
+
+可选键（有默认值，通常无需配置）：
+
+- `ABYSS_BOTTOM_N`：后 N 名预警，默认 `15`
+- `ABYSS_LAYER_MIN` / `ABYSS_LAYER_MAX`：深渊层范围，默认 `56` / `75`
+
+> 不要提交真实密码、API Key、服务器地址或私钥路径。生产环境建议 `chmod 600 .env`。
+
+## 7. 部署
+
+以 Linux 服务器为例，目录、域名、用户均使用占位符。
+
+### 7.1 构建
+
+```bash
+# 前端
+cd /opt/abyss_score/frontend
+npm ci
+npm run build
+
+# 后端
+cd /opt/abyss_score/backend
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+前端产物输出到 `frontend/dist`。
+
+### 7.2 nginx
+
+仓库提供示例配置 `deploy/nginx_abyss.conf`，复制到 nginx 配置目录并按实际域名修改：
+
+```nginx
+server {
+    listen 80;
+    server_name <your-domain-or-_>;
+    root /opt/abyss_score/frontend/dist;
+    index index.html;
+
+    location = /index.html {
+        add_header Cache-Control "no-cache, no-store, must-revalidate";
+    }
+
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }
+
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    location /api/ {
+        proxy_pass http://127.0.0.1:8000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        client_max_body_size 50M;
+    }
+}
+```
+
+```bash
+sudo nginx -t
+sudo systemctl reload nginx
+```
+
+### 7.3 systemd
+
+创建 `/etc/systemd/system/abyss-score.service`：
+
+```ini
+[Unit]
+Description=abyss-score backend
+After=network.target mysql.service
+
+[Service]
+Type=simple
+User=<service-user>
+WorkingDirectory=/opt/abyss_score/backend
+EnvironmentFile=/opt/abyss_score/.env
+ExecStart=/opt/abyss_score/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now abyss-score
+sudo systemctl status abyss-score
+```
+
+## 8. 符数推断说明
+
+符数推断的目标不是“只猜一个总符数”，而是逐层回答：满员打一次能打掉多少血、能否一次打完、需要补多少符、改打 1.5 / 2 次是否更划算，再在全周资源约束下排出可行方案。
+
+### 8.1 样本筛选
+
+历史“周 × 层”样本按以下优先级取参照：
+
+1. 当前赛季 + 同属性
+2. 当前赛季 + 同属性等级
+3. 其他赛季 + 同属性
+4. 其他赛季 + 同属性等级
+5. 全局兜底
+
+同时应用这些规则：
+
+- 每个赛季**前 3 轮不参与参考**：早期符伤害尚未到 1.4% 上限，直接使用会高估所需符数。
+- 样本按时间衰减加权：`exp(-Δ周数 / 12)`，再乘以匹配权重。
+- 使用加权中位数聚合；有效样本量 `n_eff >= 4` 时停止继续补桶。
+- 小样本做收缩（`k = 5`）；同层没有样本时按相邻层或全局比例退化。
+- 跨赛季样本按赛季强度 delta 修正（当前默认 S17 = +10%）。
+
+### 8.2 D1 反推
+
+从历史某层的 Boss 血量 `H`、单张符伤害 `T`、投放符数 `q`、剩余血量 `R`、挑战次数 `a` 反推“满员打一次”的伤害 `D1`：
+
+```text
+R > 0：D1 = max(0, (H - R - q × T) / a)
+R = 0：B = max(0, H - q × T)，按次数取区间，点估计取区间中点
+D1_per100 = D1 × 100 / N_history
+```
+
+`D1` 最终统一归一到 100 人口径，便于跨轮次比较。
+
+### 8.3 单层方案
+
+每层生成三种方案：
+
+| 次数 | 含义 | 耗时 | 额外失败 |
+| --- | --- | --- | --- |
+| 1 次 | 全员各打一次 | 2.5 分钟 | 0 |
+| 1.5 次 | 5 个队伍打两次、5 个队伍打一次 | 5 分钟 | 0.5 |
+| 2 次 | 全员各打两次 | 5 分钟 | 1 |
+
+1.5 次相对 2 次节省失败次数，相对 1 次节省符，但不节省时间。
+
+### 8.4 全周 DP 约束
+
+逐层从 56 层推进到 **74 层**（本季最高层按 74 截断），在以下硬约束下做动态规划：
+
+- 全周符数 `<= 100`（默认 100 人 × 每人 1 张，全周共享）
+- 全周额外失败次数 `<= 5`
+- 全周总耗时 `<= 60 分钟`（50–55 层每层约 1 分钟，固定 6 分钟；56 层起按上表计时）
+
+目标按字典序：**最高层最大 → 总耗时最短 → 失败次数最少 → 总符数最少**。
+
+高消耗 Boss 层有两种策略：
+
+- `prefer_talisman`（默认）：优先补符保持 1 次，符预算或时间不够时才回退到 1.5 / 2 次。
+- `prefer_attempts`：高消耗层允许改打 1.5 / 2 次省符。
+
+### 8.5 回测表现
+
+当前使用按时间切分的四折回测（每折只用严格更早的样本，避免泄漏）：
+
+| 指标 | 结果 |
+| --- | --- |
+| 最高层精确命中率 | 50.00% |
+| 最高层 ±1 命中率 | 75.00% |
+| 最高层 MAE | 2.00 层 |
+| 总符 WAPE | 4.40% |
+| 总符 MAE | 4.25 张 |
+
+> 回测只有 4 折，且高层样本很少，以上结果**仅供参考**，不代表稳定线上精度。
+
+## 9. 已知限制
+
+- **数据缺口**：部分历史丢符记录缺少挑战次数，无法反推 D1（当前报告中为 42 条）；缺失层配置或属性记录的轮次也会降低推断质量。
+- **高层样本少**：72、73 层各只有约 1 条历史样本，74 层没有样本，最高层区间偏乐观，越往高层误差越大。
+- **回测样本有限**：目前只有四折，指标波动较大，不能当作严格的生产精度承诺。
+- **复合属性识别**：属性按规则做全半角归一、别名映射和分隔符拆分；无法识别的属性会归为 `other` 并降低置信度。多属性叠加的强度折算仍是规则口径，可能产生偏差。
+- **高消耗 Boss 依赖人工确认**：自动候选只提供建议，未确认的高消耗 Boss 不参与保守值计算。
+- **未接入大模型**：当前所有数值都由规则模型计算。Qwen 仅预留了 `.env` 配置与设计，尚未接入代码；即使后续接入，也只用于解释结果，不参与数值计算。
+- **没有完整登录/鉴权**：管理端密码只在前端校验，后端接口和 CORS 为开放状态，主要依赖网址保密，不适合直接裸露在公网。
+- **游戏数值变动**：单层伤害依赖冻结的层配置与约 1.4% 的符伤害比例；游戏调整数值后需要同步更新配置。
+
+## 10. 仓库说明
+
+欢迎通过 Issue 反馈问题或提交 PR；请勿在 Issue 中粘贴真实账号、密码、API Key 或服务器信息。
+
+本仓库当前未包含 `LICENSE` 文件，暂未声明开源许可证。
