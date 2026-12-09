@@ -9,12 +9,15 @@ from fastapi import APIRouter, Depends, File, UploadFile, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.core.security import issue_admin_token, require_admin
 from app.models.abyss_round import AbyssRound
 from app.models.battle_report import BattleReport
 from app.models.season import Season
 from app.services import abyss_service, boss_roster_service, calc_service, high_cost_analysis, manage_service, query_service, talisman_loss_service
 
 router = APIRouter(prefix="/admin", tags=["admin"])
+# 需要管理端 token 的接口统一挂在这个 router 上
+admin_router = APIRouter(prefix="/admin", tags=["admin"], dependencies=[Depends(require_admin)])
 
 
 # ===== 身份选择说明（前端用）=====
@@ -31,7 +34,7 @@ def identity_info():
 
 
 # ===== 赛季 Boss 名单（可编辑/确认）=====
-@router.get("/season-bosses/field-spec")
+@admin_router.get("/season-bosses/field-spec")
 def season_boss_field_spec():
     """可导入字段说明（管理页面后续接入）。"""
     return {
@@ -51,7 +54,7 @@ def season_boss_field_spec():
     }
 
 
-@router.get("/season-bosses")
+@admin_router.get("/season-bosses")
 def list_season_bosses(
     season_id: int | None = None,
     status: str | None = None,
@@ -62,7 +65,7 @@ def list_season_bosses(
     return boss_roster_service.list_bosses(db, season_id=season_id, status=status, keyword=keyword)
 
 
-@router.post("/season-bosses")
+@admin_router.post("/season-bosses")
 def create_season_boss(payload: dict, db: Session = Depends(get_db)):
     try:
         return boss_roster_service.create_boss(db, payload)
@@ -70,7 +73,7 @@ def create_season_boss(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, str(e))
 
 
-@router.post("/season-bosses/batch-confirm")
+@admin_router.post("/season-bosses/batch-confirm")
 def batch_confirm_season_bosses(payload: dict, db: Session = Depends(get_db)):
     """批量确认。payload: {ids:[...]} 或 {season_id:4}；可带 confirmed_by。"""
     try:
@@ -84,7 +87,7 @@ def batch_confirm_season_bosses(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, str(e))
 
 
-@router.post("/season-bosses/import")
+@admin_router.post("/season-bosses/import")
 def import_season_bosses(payload: dict, db: Session = Depends(get_db)):
     """批量导入/更新。payload: {season_id, default_status, rows:[...]}"""
     try:
@@ -99,7 +102,7 @@ def import_season_bosses(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, str(e))
 
 
-@router.get("/season-bosses/match-preview")
+@admin_router.get("/season-bosses/match-preview")
 def preview_season_boss_match(
     name: str,
     season_id: int,
@@ -109,7 +112,7 @@ def preview_season_boss_match(
     return boss_roster_service.preview_match(db, name, season_id)
 
 
-@router.put("/season-bosses/{boss_id}")
+@admin_router.put("/season-bosses/{boss_id}")
 def update_season_boss(boss_id: int, payload: dict, db: Session = Depends(get_db)):
     try:
         return boss_roster_service.update_boss(db, boss_id, payload)
@@ -117,7 +120,7 @@ def update_season_boss(boss_id: int, payload: dict, db: Session = Depends(get_db
         raise HTTPException(400, str(e))
 
 
-@router.delete("/season-bosses/{boss_id}")
+@admin_router.delete("/season-bosses/{boss_id}")
 def delete_season_boss(boss_id: int, db: Session = Depends(get_db)):
     try:
         return boss_roster_service.delete_boss(db, boss_id)
@@ -126,7 +129,7 @@ def delete_season_boss(boss_id: int, db: Session = Depends(get_db)):
 
 
 # ===== 数据驱动的高消耗候选 =====
-@router.get("/high-cost-candidates")
+@admin_router.get("/high-cost-candidates")
 def get_high_cost_candidates(
     abs_threshold: float = 10.0,
     ratio_threshold: float = 0.5,
@@ -138,7 +141,7 @@ def get_high_cost_candidates(
     )
 
 
-@router.post("/high-cost-candidates/refresh")
+@admin_router.post("/high-cost-candidates/refresh")
 def refresh_high_cost_candidates(
     abs_threshold: float = 10.0,
     ratio_threshold: float = 0.5,
@@ -162,7 +165,7 @@ def _deactivate_other_seasons(db: Session, except_id: int | None = None) -> None
         s.is_active = False
 
 
-@router.post("/seasons")
+@admin_router.post("/seasons")
 def create_season(payload: dict, db: Session = Depends(get_db)):
     """创建新赛季。若设为活跃赛季，自动创建第一轮（日期=下周五，week_key 取该日的 ISO 自然周）。"""
     code = (payload.get("season_code") or "").strip()
@@ -212,7 +215,7 @@ def create_season(payload: dict, db: Session = Depends(get_db)):
     return {"id": s.id, "season_code": s.season_code, "is_active": s.is_active}
 
 
-@router.put("/seasons/{season_id}")
+@admin_router.put("/seasons/{season_id}")
 def update_season(season_id: int, payload: dict, db: Session = Depends(get_db)):
     """修改赛季：season_code 改名；is_active 切换当前赛季（同时唯一化）。"""
     s = db.get(Season, season_id)
@@ -240,12 +243,12 @@ def update_season(season_id: int, payload: dict, db: Session = Depends(get_db)):
 
 
 # ===== 小队 =====
-@router.get("/squads")
+@admin_router.get("/squads")
 def list_squads(db: Session = Depends(get_db)):
     return manage_service.list_squads(db)
 
 
-@router.put("/squads/{squad_no}")
+@admin_router.put("/squads/{squad_no}")
 def upsert_squad(squad_no: int, payload: dict, db: Session = Depends(get_db)):
     return manage_service.upsert_squad(db, squad_no=squad_no, name=payload.get("name"))
 
@@ -256,7 +259,7 @@ def list_members(squad_no: int | None = None, db: Session = Depends(get_db)):
     return manage_service.list_members(db, squad_no=squad_no)
 
 
-@router.post("/members")
+@admin_router.post("/members")
 def create_member(payload: dict, db: Session = Depends(get_db)):
     try:
         return manage_service.create_member(
@@ -270,7 +273,7 @@ def create_member(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, str(e))
 
 
-@router.put("/members/{member_id}")
+@admin_router.put("/members/{member_id}")
 def update_member(member_id: int, payload: dict, db: Session = Depends(get_db)):
     try:
         return manage_service.update_member(
@@ -283,14 +286,14 @@ def update_member(member_id: int, payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(404, str(e))
 
 
-@router.delete("/members/{member_id}")
+@admin_router.delete("/members/{member_id}")
 def delete_member(member_id: int, db: Session = Depends(get_db)):
     """从花名册彻底删除成员（成员管理用）。"""
     ok = manage_service.delete_member(db, member_id)
     return {"deleted": ok}
 
 
-@router.put("/members/{member_id}/remove-from-squad")
+@admin_router.put("/members/{member_id}/remove-from-squad")
 def remove_from_squad(member_id: int, db: Session = Depends(get_db)):
     """仅从当前小队移出（小队管理用），不删除成员记录。"""
     try:
@@ -299,7 +302,7 @@ def remove_from_squad(member_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, str(e))
 
 
-@router.put("/members/{member_id}/set-captain")
+@admin_router.put("/members/{member_id}/set-captain")
 def set_captain(member_id: int, db: Session = Depends(get_db)):
     """设为队长（自动固定在 seq_no=0）。"""
     try:
@@ -308,7 +311,7 @@ def set_captain(member_id: int, db: Session = Depends(get_db)):
         raise HTTPException(400, str(e))
 
 
-@router.put("/members/{member_id}/unset-captain")
+@admin_router.put("/members/{member_id}/unset-captain")
 def unset_captain(member_id: int, db: Session = Depends(get_db)):
     """取消队长标记（不移出小队）。"""
     try:
@@ -317,7 +320,7 @@ def unset_captain(member_id: int, db: Session = Depends(get_db)):
         raise HTTPException(404, str(e))
 
 
-@router.put("/members/{member_id}/assign-squad/{squad_no}")
+@admin_router.put("/members/{member_id}/assign-squad/{squad_no}")
 def assign_squad(member_id: int, squad_no: int, db: Session = Depends(get_db)):
     try:
         return manage_service.assign_squad_by_squad_no(db, member_id, squad_no)
@@ -325,7 +328,7 @@ def assign_squad(member_id: int, squad_no: int, db: Session = Depends(get_db)):
         raise HTTPException(400, str(e))
 
 
-@router.put("/members/{member_id}/confirm-nickname")
+@admin_router.put("/members/{member_id}/confirm-nickname")
 def confirm_nickname(member_id: int, payload: dict, db: Session = Depends(get_db)):
     """管理确认修改昵称（处理战报昵称不一致）。"""
     try:
@@ -334,7 +337,7 @@ def confirm_nickname(member_id: int, payload: dict, db: Session = Depends(get_db
         raise HTTPException(404, str(e))
 
 
-@router.post("/members/import")
+@admin_router.post("/members/import")
 def import_members(payload: dict, db: Session = Depends(get_db)):
     """批量导入成员。payload: {squad_no, members: [{uid, current_nickname, seq_no?}]}"""
     squad_no = payload["squad_no"]
@@ -355,7 +358,7 @@ def import_members(payload: dict, db: Session = Depends(get_db)):
 
 
 # ===== 轮次推进 =====
-@router.post("/advance-round")
+@admin_router.post("/advance-round")
 def advance_round(payload: dict, db: Session = Depends(get_db)):
     """结束当前轮并进入下一轮（保留当前轮丢符历史，不做删除）。
 
@@ -371,7 +374,7 @@ def advance_round(payload: dict, db: Session = Depends(get_db)):
 
 
 # ===== 每周小队名单快照 =====
-@router.post("/squad-roster/save")
+@admin_router.post("/squad-roster/save")
 def save_squad_roster(payload: dict, db: Session = Depends(get_db)):
     """保存当前小队名单为某轮周快照（作为下一周比对基线）。"""
     from app.services import squad_roster_service
@@ -383,7 +386,7 @@ def save_squad_roster(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, str(e))
 
 
-@router.get("/squad-roster/status")
+@admin_router.get("/squad-roster/status")
 def squad_roster_status(round_id: int, db: Session = Depends(get_db)):
     """该轮小队是否已保存 + 当前名单相对上周的新入/调队情况。"""
     from app.services import squad_roster_service
@@ -391,7 +394,7 @@ def squad_roster_status(round_id: int, db: Session = Depends(get_db)):
 
 
 # ===== 战报上传 =====
-@router.post("/battle-reports/upload")
+@admin_router.post("/battle-reports/upload")
 async def upload_battle_report(
     file: UploadFile = File(...),
     season_id: int | None = Query(None),
@@ -407,7 +410,7 @@ async def upload_battle_report(
     return result
 
 
-@router.get("/battle-reports")
+@admin_router.get("/battle-reports")
 def get_battle_reports(round_id: int, db: Session = Depends(get_db)):
     rows = db.query(BattleReport).filter(BattleReport.round_id == round_id).all()
     return [{"uid": r.uid, "nickname_snapshot": r.nickname_snapshot, "raw_rank": r.raw_rank,
@@ -444,7 +447,7 @@ def get_round_roster(round_id: int, squad_no: int | None = None, db: Session = D
     return talisman_loss_service.get_round_roster(db, round_id=round_id, squad_no=squad_no)
 
 
-@router.post("/talisman-loss/import-upload")
+@admin_router.post("/talisman-loss/import-upload")
 async def import_loss_table_upload(
     round_id: int = Query(...),
     file: UploadFile = File(...),
@@ -475,7 +478,7 @@ def get_admin_abyss_table(round_id: int, db: Session = Depends(get_db)):
     return query_service.get_abyss_table(db, round_id, public=False)
 
 
-@router.get("/results/bottom15")
+@admin_router.get("/results/bottom15")
 def get_bottom15_stats(season_id: int | None = None, min_count: int = 1, db: Session = Depends(get_db)):
     """后15名劝退预警统计（管理可见）。"""
     return query_service.get_bottom15_stats(db, season_id=season_id, min_count=min_count)
@@ -489,7 +492,7 @@ def recompute(round_id: int, db: Session = Depends(get_db)):
 
 
 # ===== 家族花名册同步 =====
-@router.post("/roster/sync-upload")
+@admin_router.post("/roster/sync-upload")
 async def sync_roster_upload(file: UploadFile = File(...), db: Session = Depends(get_db)):
     """上传家族花名册 xlsx，按 UID 同步成员：
     - 保留：花名册+DB 都有，昵称若变则更新
@@ -538,7 +541,7 @@ def export_abyss_table(round_id: int, db: Session = Depends(get_db)):
 
 
 # ===== 导出高清图片（PIL）=====
-@router.get("/export/squad-table-image")
+@admin_router.get("/export/squad-table-image")
 def export_squad_table_image(round_id: int | None = None, db: Session = Depends(get_db)):
     """导出小队管理表为高清 PNG（新入/调队成员黄色高亮）。"""
     from app.services import image_export_service
@@ -575,8 +578,95 @@ def verify_password(payload: dict):
     return {"ok": ok}
 
 
+@router.post("/login")
+def admin_login(payload: dict):
+    """校验管理端密码并签发带过期时间的 HMAC token。"""
+    if not ADMIN_PASSWORD or (payload.get("password") or "") != ADMIN_PASSWORD:
+        raise HTTPException(401, "管理密码错误")
+    try:
+        return issue_admin_token()
+    except RuntimeError as e:
+        raise HTTPException(503, str(e))
+
+
+# ===== 符数推断（规则配置 + 本周结果 + 逐层明细）=====
+@admin_router.get("/forecast/settings")
+def get_forecast_settings(db: Session = Depends(get_db)):
+    """推断规则配置：当前值、默认值、最近变更日志。"""
+    from app.services import forecast_settings_service
+    return {
+        "settings": forecast_settings_service.get_settings(db),
+        "defaults": forecast_settings_service.defaults(),
+        "logs": forecast_settings_service.list_logs(db, limit=20),
+    }
+
+
+@admin_router.put("/forecast/settings")
+def update_forecast_settings(payload: dict, db: Session = Depends(get_db)):
+    """保存推断规则；只影响之后的运行，不改历史推断记录。"""
+    from app.services import forecast_settings_service
+    try:
+        settings_data = forecast_settings_service.update_settings(
+            db, payload, changed_by=payload.get("updated_by") or "admin"
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {
+        "settings": settings_data,
+        "defaults": forecast_settings_service.defaults(),
+        "logs": forecast_settings_service.list_logs(db, limit=20),
+    }
+
+
+@admin_router.get("/forecast/current")
+def get_forecast_current(round_id: int | None = None, db: Session = Depends(get_db)):
+    """当前周次的推断结果；尚未运行时自动跑一次并落库。"""
+    from app.services.talisman_forecast import service as forecast_service
+    try:
+        return forecast_service.get_current_forecast(db, round_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@admin_router.get("/forecast/current/layers")
+def get_forecast_current_layers(round_id: int | None = None, db: Session = Depends(get_db)):
+    """当前周次的逐层方案明细（含预算余量）。"""
+    from app.services.talisman_forecast import service as forecast_service
+    try:
+        return forecast_service.get_current_layers(db, round_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@admin_router.post("/forecast/run")
+def run_forecast(round_id: int | None = None, created_by: str | None = None, db: Session = Depends(get_db)):
+    """按当前规则重新推断；锁定期返回 403。"""
+    from app.services.talisman_forecast import service as forecast_service
+    try:
+        return forecast_service.run_forecast(db, round_id, created_by=created_by)
+    except forecast_service.ForecastLockedError as e:
+        raise HTTPException(403, str(e))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@admin_router.get("/forecast/records")
+def list_forecast_records(
+    week_key: str | None = None,
+    round_id: int | None = None,
+    limit: int = 50,
+    db: Session = Depends(get_db),
+):
+    """推断记录列表：支持按 week_key / round_id 查询。"""
+    from app.services.talisman_forecast import service as forecast_service
+    try:
+        return {"records": forecast_service.list_forecast_records(db, week_key, round_id, limit)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 # ===== 小队管理导出 CSV =====
-@router.get("/export/squads-csv")
+@admin_router.get("/export/squads-csv")
 def export_squads_csv(db: Session = Depends(get_db)):
     """导出小队成员表为 CSV：序号、UID、昵称、小队。"""
     import csv, io
@@ -600,7 +690,7 @@ def export_squads_csv(db: Session = Depends(get_db)):
 
 
 # ===== 丢符层数导出 CSV（合并所有小队）=====
-@router.get("/export/talisman-loss-csv")
+@admin_router.get("/export/talisman-loss-csv")
 def export_talisman_loss_csv(round_id: int, db: Session = Depends(get_db)):
     """导出所有小队丢符层数为 CSV：序号(0.1 形式)、昵称、丢符层数。"""
     import csv, io
@@ -636,21 +726,21 @@ def export_talisman_loss_csv(round_id: int, db: Session = Depends(get_db)):
 
 
 # ===== 丢符统计 =====
-@router.get("/loss-stats/matrix")
+@admin_router.get("/loss-stats/matrix")
 def get_loss_stats_matrix(round_id: int, db: Session = Depends(get_db)):
     """丢符统计第一张表：小队×层数丢符人数矩阵。"""
     from app.services import loss_stats_service
     return loss_stats_service.get_loss_matrix(db, round_id)
 
 
-@router.get("/loss-stats/layer-info")
+@admin_router.get("/loss-stats/layer-info")
 def get_loss_stats_layer_info(round_id: int, db: Session = Depends(get_db)):
     """丢符统计第二张表：层数/血量/Boss/次数/丢符数。"""
     from app.services import loss_stats_service
     return loss_stats_service.get_layer_info(db, round_id)
 
 
-@router.put("/loss-stats/round-info")
+@admin_router.put("/loss-stats/round-info")
 def save_loss_stats_round_info(payload: dict, db: Session = Depends(get_db)):
     """保存轮次属性与各层 Boss/次数。
     payload: { round_id, element, layers: [{layer, boss_name, times, remaining_hp}] }
@@ -668,7 +758,7 @@ def save_loss_stats_round_info(payload: dict, db: Session = Depends(get_db)):
 
 
 # ===== 全局层配置（每层 Boss 血量 + 伤害比例）=====
-@router.get("/layer-configs")
+@admin_router.get("/layer-configs")
 def get_layer_configs(round_id: int | None = None, db: Session = Depends(get_db)):
     """读取层配置（血量、伤害比例、丢符伤害）。
 
@@ -678,7 +768,7 @@ def get_layer_configs(round_id: int | None = None, db: Session = Depends(get_db)
     return loss_stats_service.get_layer_configs(db, round_id=round_id)
 
 
-@router.put("/layer-configs")
+@admin_router.put("/layer-configs")
 def save_layer_configs(payload: dict, db: Session = Depends(get_db)):
     """按所选轮次保存层配置快照。
     payload: { layers: [{layer, boss_hp_wan, damage_ratio}], round_ids: [10, 11] }
@@ -696,7 +786,7 @@ def save_layer_configs(payload: dict, db: Session = Depends(get_db)):
         raise HTTPException(400, str(e))
 
 
-@router.get("/export/loss-stats-csv")
+@admin_router.get("/export/loss-stats-csv")
 def export_loss_stats_csv(round_id: int, db: Session = Depends(get_db)):
     """导出丢符统计两张表为 CSV。"""
     import csv, io
@@ -734,7 +824,7 @@ def export_loss_stats_csv(round_id: int, db: Session = Depends(get_db)):
     )
 
 
-@router.get("/export/loss-stats-image")
+@admin_router.get("/export/loss-stats-image")
 def export_loss_stats_image(round_id: int, db: Session = Depends(get_db)):
     """导出丢符统计两张表为高清 PNG。"""
     from app.services import image_export_service

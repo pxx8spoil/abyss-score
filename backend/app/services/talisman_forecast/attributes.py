@@ -7,6 +7,7 @@ import unicodedata
 from sqlalchemy.orm import Session
 
 from app.models.abyss_round import AbyssRound
+from app.services.talisman_forecast.constants import top2_to_top1_threshold
 
 TOP1 = {"愈战愈勇", "忍术"}
 TOP2 = {"雷系", "风系", "水系", "火系", "武器", "同舟共济"}
@@ -58,7 +59,7 @@ def _canonical_token(token: str) -> str | None:
     return None
 
 
-def split_attribute(raw: str | None) -> dict:
+def split_attribute(raw: str | None, top2_rules: dict | None = None) -> dict:
     """拆分复合属性，返回规范词元、等级和无法识别的原始词元。"""
     if not raw:
         return {
@@ -94,10 +95,12 @@ def split_attribute(raw: str | None) -> dict:
     canonical = "+".join(components)
     level = attribute_level(canonical)
     note = None
-    # 同一周出现 3 个及以上 top2 加成，按 top1 处理
-    if len(set(components) & TOP2) >= 3 and level != "top1":
+    # 按规则配置决定多少个 top2 折算 top1（默认 3 个及以上）
+    threshold = top2_to_top1_threshold(top2_rules)
+    top2_count = len(set(components) & TOP2)
+    if threshold is not None and top2_count >= threshold and level != "top1":
         level = "top1"
-        note = "3×top2 折算 top1"
+        note = f"{top2_count}×top2 折算 top1"
     return {
         "raw": raw,
         "components": components,
@@ -109,9 +112,9 @@ def split_attribute(raw: str | None) -> dict:
     }
 
 
-def normalize_attribute(raw: str | None) -> dict:
+def normalize_attribute(raw: str | None, top2_rules: dict | None = None) -> dict:
     """返回 {canonical, level, note, recognized, components, unrecognized, raw}。"""
-    info = split_attribute(raw)
+    info = split_attribute(raw, top2_rules)
     info["recognized"] = info["level"] != "other"
     return info
 
@@ -133,12 +136,12 @@ def attribute_level(canonical: str | None) -> str:
     return "other"
 
 
-def backfill_round_attributes(db: Session) -> dict:
+def backfill_round_attributes(db: Session, top2_rules: dict | None = None) -> dict:
     """把已有 element 回填到 attribute_canonical / attribute_level。"""
     updated = 0
     changed = []
     for rnd in db.query(AbyssRound).all():
-        info = normalize_attribute(rnd.element)
+        info = normalize_attribute(rnd.element, top2_rules)
         if (
             rnd.attribute_canonical != info["canonical"]
             or rnd.attribute_level != info["level"]

@@ -42,6 +42,10 @@ class Settings:
     ABYSS_LAYER_MIN: int = int(os.getenv("ABYSS_LAYER_MIN", "56"))
     ABYSS_LAYER_MAX: int = int(os.getenv("ABYSS_LAYER_MAX", "75"))
 
+    # 管理端鉴权：HMAC token 签名密钥与有效期（只从环境变量读）
+    AUTH_SECRET: str = os.getenv("ABYSS_AUTH_SECRET", "")
+    TOKEN_TTL_SECONDS: int = int(os.getenv("ABYSS_TOKEN_TTL_SECONDS", "43200"))
+
     @property
     def database_url(self) -> str:
         return (

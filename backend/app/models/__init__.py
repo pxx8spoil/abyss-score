@@ -16,6 +16,7 @@ from app.models.high_cost_boss import HighCostBoss
 from app.models.season_boss import SeasonBoss
 from app.models.round_outcome import RoundOutcome
 from app.models.talisman_forecast import TalismanForecast, TalismanForecastFeedback
+from app.models.forecast_settings import ForecastSettings, ForecastSettingsLog
 
 __all__ = [
     "Squad",
@@ -37,4 +38,6 @@ __all__ = [
     "RoundOutcome",
     "TalismanForecast",
     "TalismanForecastFeedback",
+    "ForecastSettings",
+    "ForecastSettingsLog",
 ]

@@ -43,3 +43,41 @@ MATCH_WEIGHT = {
     "other_season_same_level": 0.8,
     "global": 0.6,
 }
+
+
+def forecast_layers(max_layer: int = FORECAST_MAX_LAYER) -> list[int]:
+    """可配置最高层下的推断层范围。"""
+    return [l for l in LAYERS if l <= int(max_layer)]
+
+
+def base_low_layer_minutes(
+    low_start: int = LOW_LAYER_START,
+    low_minutes: float = LOW_LAYER_MINUTES,
+) -> float:
+    """低层固定耗时：(深渊起始层 - 低层起点) × 每层耗时，最低 0。"""
+    return max(0.0, (settings.ABYSS_LAYER_MIN - int(low_start)) * float(low_minutes))
+
+
+def time_minutes_map(
+    deep_minutes: float = TIME_MINUTES[1.0],
+    multi_minutes: float = TIME_MINUTES[1.5],
+) -> dict[float, float]:
+    """次数 -> 耗时（分钟），1.5/2 次共用 multi_minutes。"""
+    return {1.0: float(deep_minutes), 1.5: float(multi_minutes), 2.0: float(multi_minutes)}
+
+
+def top2_to_top1_threshold(rules: dict | None = None) -> int | None:
+    """三个 top2 折算 top1 开关 -> 生效阈值。
+
+    多个开关同时开启时取最小阈值（1 -> 2 -> 3）；全关返回 None。
+    未传 rules 时保持历史默认：3 个及以上折算。
+    """
+    if not rules:
+        return 3
+    if rules.get("top2_one_to_top1"):
+        return 1
+    if rules.get("top2_two_to_top1"):
+        return 2
+    if rules.get("top2_three_to_top1", True):
+        return 3
+    return None

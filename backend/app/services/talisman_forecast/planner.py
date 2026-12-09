@@ -22,8 +22,20 @@ def _ceil_talismans(gap: float, talisman_damage: float) -> int:
     return int(math.ceil(gap / talisman_damage - 1e-9))
 
 
-def layer_option_rows(H: float, T: float, D1: float, N: int) -> list[dict]:
-    """单层 1 / 1.5 / 2 次三种方案（包含不可行方案，便于展示）。"""
+def layer_option_rows(
+    H: float,
+    T: float,
+    D1: float,
+    N: int,
+    time_minutes: dict[float, float] | None = None,
+    failure_count: dict[float, float] | None = None,
+) -> list[dict]:
+    """单层 1 / 1.5 / 2 次三种方案（包含不可行方案，便于展示）。
+
+    time_minutes / failure_count 由推断配置传入；缺省用默认口径。
+    """
+    time_minutes = time_minutes or TIME_MINUTES
+    failure_count = failure_count or FAILURE_COUNT
     rows = []
     for a in ATTEMPTS:
         damage = a * D1
@@ -34,14 +46,14 @@ def layer_option_rows(H: float, T: float, D1: float, N: int) -> list[dict]:
         else:
             q = None
         feasible = q is not None and q <= N
-        time_minutes = TIME_MINUTES[a]
-        failure = FAILURE_COUNT[a]
+        time_minutes_a = float(time_minutes[a])
+        failure = float(failure_count[a])
         rows.append({
             "attempts": a,
             "damage": damage,
             "gap": max(0.0, H - damage),
             "talismans": q,
-            "time_minutes": time_minutes,
+            "time_minutes": time_minutes_a,
             "failure_cost": failure,
             "failure_units": int(round(failure * 2)),
             "feasible": feasible,

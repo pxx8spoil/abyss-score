@@ -83,6 +83,7 @@ class _Context:
         configs: dict[int, dict],
         infos: dict[int, dict],
         samples: list[dict],
+        first_n_excluded: int = FIRST_N_ROUNDS_EXCLUDED,
     ):
         self.target_id = target_id
         self.target_date = target_date
@@ -93,12 +94,13 @@ class _Context:
         self.delta = float(delta or 0.0)
         self.configs = configs
         self.infos = infos
+        self.first_n_excluded = int(first_n_excluded)
         self.eligible = self._build_eligible(samples)
 
     def _build_eligible(self, samples: list[dict]) -> list[dict]:
         out = []
         for s in samples:
-            if s.get("seq") is None or int(s["seq"]) <= FIRST_N_ROUNDS_EXCLUDED:
+            if s.get("seq") is None or int(s["seq"]) <= self.first_n_excluded:
                 continue
             d = _sample_date(s)
             if d is None:
@@ -242,6 +244,7 @@ def estimate_layers(
     configs: dict[int, dict],
     infos: dict[int, dict],
     layers: list[int],
+    first_n_excluded: int = FIRST_N_ROUNDS_EXCLUDED,
 ) -> dict[int, dict]:
     ctx = _Context(
         target_id=target_id,
@@ -253,6 +256,7 @@ def estimate_layers(
         configs=configs,
         infos=infos,
         samples=samples_pool,
+        first_n_excluded=first_n_excluded,
     )
 
     results: dict[int, dict] = {}

@@ -1,7 +1,7 @@
 """符数推断编排：属性 -> 样本 -> D1 -> 单层方案 -> 三情景 DP -> 落库。"""
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, time as dt_time, timedelta
 
 from sqlalchemy.orm import Session
 
@@ -10,27 +10,32 @@ from app.models.abyss_round import AbyssRound
 from app.models.round_layer_info import RoundLayerInfo
 from app.models.season import Season
 from app.models.talisman_forecast import TalismanForecast
-from app.services import layer_config_service
+from app.services import forecast_settings_service, layer_config_service
 from app.services.talisman_forecast import attributes, boss_matcher, sample_selection
 from app.services.talisman_forecast.constants import (
-    BASE_LOW_LAYER_MINUTES,
     DEFAULT_MAX_FAILURES,
     DEFAULT_PARTICIPANTS,
     DEFAULT_TALISMANS_PER_PERSON,
-    FORECAST_LAYERS,
-    FORECAST_MAX_LAYER,
-    MAX_TOTAL_MINUTES,
+    LAYERS,
     RULE_VERSION,
+    base_low_layer_minutes as _base_low_layer_minutes,
+    forecast_layers as _forecast_layers,
+    time_minutes_map as _time_minutes_map,
 )
 from app.services.talisman_forecast.d1_reverse import (
     get_round_sequences,
     reverse_all_samples,
 )
+from app.services.talisman_forecast.interpreter import get_interpreter
 from app.services.talisman_forecast.planner import layer_option_rows, solve_week
 from app.services.talisman_forecast.season_strength import get_season_delta
 
 _CONFIDENCE_RANK = {"low": 0, "medium": 1, "high": 2}
 _RANK_CONFIDENCE = {0: "low", 1: "medium", 2: "high"}
+
+
+class ForecastLockedError(Exception):
+    """周五截止后到下一轮切换前，禁止创建新推断。"""
 
 
 def _as_date(value) -> date | None:
@@ -54,10 +59,11 @@ def _overall_confidence(
     high_top: int | None,
     attribute_recognized: bool,
     has_any_sample: bool,
+    layers: list[int],
 ) -> tuple[str, float]:
     if top_layer is None:
         return "low", 0.0
-    layers = [l for l in FORECAST_LAYERS if l <= top_layer]
+    layers = [l for l in layers if l <= top_layer]
     levels = [estimates.get(l, {}).get("confidence", "low") for l in layers]
     scores = [estimates.get(l, {}).get("confidence_score", 0.0) for l in layers]
     level = _RANK_CONFIDENCE[min(_CONFIDENCE_RANK.get(x, 0) for x in levels)] if levels else "low"
@@ -78,38 +84,112 @@ def _comparison(rows: list[dict]) -> dict:
             return None
         return x["talismans"] - y["talismans"]
 
-    b_save = _save(a, b)
-    c_save = _save(a, c)
+    def _pair(x, y):
+        """返回 (省符数, 多花时间, 多花失败次数)。"""
+        save = _save(x, y)
+        if save is None:
+            return None, None, None
+        extra_time = round(float(y["time_minutes"]) - float(x["time_minutes"]), 2)
+        extra_failures = round(float(y["failure_cost"]) - float(x["failure_cost"]), 2)
+        return save, extra_time, extra_failures
+
+    b_save, b_time, b_fail = _pair(a, b)
+    c_save, c_time, c_fail = _pair(a, c)
     b_over_c = _save(b, c)
     return {
         "b_vs_a_save_talismans": b_save,
-        "b_vs_a_extra_minutes": 2.5 if b_save is not None else None,
-        "b_vs_a_talismans_per_failure": round(b_save / 0.5, 2) if b_save is not None else None,
-        "b_vs_a_talismans_per_minute": round(b_save / 2.5, 2) if b_save is not None else None,
+        "b_vs_a_extra_minutes": b_time,
+        "b_vs_a_talismans_per_failure": round(b_save / b_fail, 2) if b_save is not None and b_fail else None,
+        "b_vs_a_talismans_per_minute": round(b_save / b_time, 2) if b_save is not None and b_time else None,
         "c_vs_a_save_talismans": c_save,
-        "c_vs_a_extra_minutes": 2.5 if c_save is not None else None,
-        "c_vs_a_talismans_per_failure": round(c_save / 1.0, 2) if c_save is not None else None,
-        "c_vs_a_talismans_per_minute": round(c_save / 2.5, 2) if c_save is not None else None,
+        "c_vs_a_extra_minutes": c_time,
+        "c_vs_a_talismans_per_failure": round(c_save / c_fail, 2) if c_save is not None and c_fail else None,
+        "c_vs_a_talismans_per_minute": round(c_save / c_time, 2) if c_save is not None and c_time else None,
         "b_vs_c_extra_talismans": b_over_c,
-        "b_vs_c_saved_failures": 0.5 if b_over_c is not None else None,
+        "b_vs_c_saved_failures": round(float(c["failure_cost"]) - float(b["failure_cost"]), 2) if b_over_c is not None else None,
     }
+
+
+def _plan_reason(rec: dict | None, fallback: dict | None) -> str | None:
+    """单层推荐理由（含回退说明）。"""
+    if not rec:
+        return "未纳入本周方案（层数或资源不足）"
+    attempts = float(rec["attempts"])
+    talismans = int(rec["talismans"])
+    if attempts == 1.0:
+        text = "一次打满，无需补符" if talismans == 0 else f"补 {talismans} 张符保持 1 次，节省失败与时间"
+    elif attempts == 1.5:
+        text = f"1.5 次（补 {talismans} 张），比 2 次少记 0.5 次失败"
+    else:
+        text = f"2 次（补 {talismans} 张），用失败次数换取输出"
+    if fallback:
+        text += f"；{fallback['label']}：{fallback['note']}"
+    return text
+
+
+def _mark_fallbacks(plan_rows: list[dict], N: int, max_total_minutes: float, base_minutes: float,
+                    high_cost_mode: str) -> None:
+    """给逐层方案补充推荐理由与预算/时间回退标记（修改 plan_rows 原对象）。"""
+    used_talismans = 0
+    used_time = float(base_minutes)
+    for row in plan_rows:
+        rec = row.get("recommended")
+        fallback = None
+        if rec:
+            single = next((o for o in row.get("options", []) if float(o["attempts"]) == 1.0), None)
+            if float(rec["attempts"]) > 1.0 and single and single.get("feasible"):
+                if used_talismans + int(single["talismans"]) > N:
+                    fallback = {"type": "budget", "label": "预算回退", "note": "单次方案超出剩余周符预算"}
+                elif used_time + float(single["time_minutes"]) > max_total_minutes + 1e-9:
+                    fallback = {"type": "time", "label": "时间回退", "note": "单次方案会超出总时长上限"}
+                elif row.get("high_cost") and high_cost_mode == "prefer_talisman":
+                    fallback = {"type": "budget", "label": "预算回退", "note": "高消耗层补符后周符不足"}
+                else:
+                    fallback = {"type": "budget", "label": "预算回退", "note": "周符/失败预算限制，改用多次"}
+            used_talismans += int(rec["talismans"])
+            used_time += float(rec["time_minutes"])
+        row["fallback"] = fallback
+        row["reason"] = _plan_reason(rec, fallback)
 
 
 def compute_forecast(
     db: Session,
     round_id: int,
     attribute: str | None = None,
-    participants: int = DEFAULT_PARTICIPANTS,
-    talismans_per_person: int = DEFAULT_TALISMANS_PER_PERSON,
-    max_failures: float = DEFAULT_MAX_FAILURES,
+    participants: int | None = None,
+    talismans_per_person: int | None = None,
+    max_failures: float | None = None,
     persist: bool = True,
     samples_pool: list[dict] | None = None,
     config_round_id: int | None = None,
     high_cost_mode: str | None = None,
+    settings_override: dict | None = None,
+    trigger: str = "auto",
+    created_by: str | None = None,
 ) -> dict:
-    high_cost_mode = (high_cost_mode or settings.HIGH_COST_MODE or "prefer_talisman").strip().lower()
+    cfg = settings_override or forecast_settings_service.get_settings(db)
+    high_cost_mode = (
+        high_cost_mode or cfg.get("high_cost_mode") or settings.HIGH_COST_MODE or "prefer_talisman"
+    ).strip().lower()
     if high_cost_mode not in {"prefer_attempts", "prefer_talisman"}:
         raise ValueError("high_cost_mode 只能是 prefer_attempts 或 prefer_talisman")
+
+    participants = int(participants) if participants is not None else DEFAULT_PARTICIPANTS
+    talismans_per_person = (
+        int(talismans_per_person) if talismans_per_person is not None else int(cfg["talismans_per_person"])
+    )
+    max_failures = float(cfg["max_failures"] if max_failures is None else max_failures)
+    max_forecast_layer = int(cfg["max_forecast_layer"])
+    forecast_layers = _forecast_layers(max_forecast_layer)
+    time_settings = _time_minutes_map(cfg["deep_layer_minutes"], cfg["multi_attempt_minutes"])
+    base_minutes = _base_low_layer_minutes(cfg["low_layer_start"], cfg["low_layer_minutes"])
+    max_total_minutes = float(cfg["max_total_minutes"])
+    # 整周符预算同时受「总预算」和「每人上限 × 参战人数」约束
+    weekly_budget = max(1, min(
+        int(cfg["weekly_talisman_budget"]),
+        participants * max(1, int(talismans_per_person)),
+    ))
+    first_n_excluded = int(cfg["exclude_first_n_rounds"])
 
     rnd = db.get(AbyssRound, round_id)
     if rnd is None:
@@ -120,7 +200,7 @@ def compute_forecast(
         db.refresh(rnd)
 
     raw_attribute = attribute or rnd.element or rnd.attribute_canonical
-    attr_info = attributes.normalize_attribute(raw_attribute)
+    attr_info = attributes.normalize_attribute(raw_attribute, cfg)
     canonical = attr_info["canonical"]
     level = attr_info["level"]
     attribute_recognized = bool(attr_info["recognized"])
@@ -161,7 +241,8 @@ def compute_forecast(
         samples_pool=pool,
         configs=configs,
         infos=infos_for_estimate,
-        layers=FORECAST_LAYERS,
+        layers=forecast_layers,
+        first_n_excluded=first_n_excluded,
     )
 
     warnings: list[str] = []
@@ -231,10 +312,10 @@ def compute_forecast(
             + " 层，已按层先验估算，请确认是否加入赛季 Boss 名单"
         )
 
-    N = max(1, int(participants) * max(1, int(talismans_per_person)))
+    N = weekly_budget
 
     scenario_options: dict[str, dict[int, list[dict]]] = {"low": {}, "mid": {}, "high": {}}
-    for layer in FORECAST_LAYERS:
+    for layer in forecast_layers:
         est = estimates.get(layer) or {}
         H = float(est.get("boss_hp") or 0)
         T = float(est.get("talisman_damage") or 0)
@@ -245,7 +326,7 @@ def compute_forecast(
             d_mid = d_low
         for scenario, value in (("low", d_low), ("mid", d_mid), ("high", d_high)):
             scenario_options[scenario][layer] = (
-                layer_option_rows(H, T, value, N) if H > 0 else []
+                layer_option_rows(H, T, value, N, time_minutes=time_settings) if H > 0 else []
             )
 
     prefer_single_layers = (
@@ -258,8 +339,8 @@ def compute_forecast(
             opts,
             N,
             max_failures,
-            base_minutes=BASE_LOW_LAYER_MINUTES,
-            max_total_minutes=MAX_TOTAL_MINUTES,
+            base_minutes=base_minutes,
+            max_total_minutes=max_total_minutes,
             prefer_single_layers=prefer_single_layers,
         )
         for scenario, opts in scenario_options.items()
@@ -270,18 +351,18 @@ def compute_forecast(
     low_top = low_sol["top_layer"]
     high_top = high_sol["top_layer"]
     if low_top is not None:
-        low_top = min(low_top, FORECAST_MAX_LAYER)
+        low_top = min(low_top, max_forecast_layer)
     if high_top is not None:
-        high_top = min(high_top, FORECAST_MAX_LAYER)
+        high_top = min(high_top, max_forecast_layer)
     if point_top is not None:
-        point_top = min(point_top, FORECAST_MAX_LAYER)
+        point_top = min(point_top, max_forecast_layer)
     if low_top is not None and high_top is not None and low_top > high_top:
         low_top, high_top = high_top, low_top
 
     mid_plan = {p["layer"]: p for p in mid_sol["plan"]}
 
     plan_rows = []
-    for layer in FORECAST_LAYERS:
+    for layer in forecast_layers:
         est = estimates.get(layer) or {}
         options = scenario_options["mid"].get(layer, [])
         recommended = mid_plan.get(layer)
@@ -329,8 +410,10 @@ def compute_forecast(
         }
         plan_rows.append(row)
 
+    _mark_fallbacks(plan_rows, N, max_total_minutes, base_minutes, high_cost_mode)
+
     confidence, confidence_score = _overall_confidence(
-        estimates, point_top, low_top, high_top, attribute_recognized, has_any_sample
+        estimates, point_top, low_top, high_top, attribute_recognized, has_any_sample, forecast_layers
     )
     if low_top is not None and high_top is not None and high_top - low_top >= 3:
         warnings.append("保守与乐观情景相差 3 层以上，区间较宽，仅供参考")
@@ -342,7 +425,7 @@ def compute_forecast(
     })
     similar_rounds = []
     seen = set()
-    for layer in FORECAST_LAYERS:
+    for layer in forecast_layers:
         for item in estimates.get(layer, {}).get("similar_rounds", []):
             key = (item["round_id"], item["layer"])
             if key in seen:
@@ -350,7 +433,7 @@ def compute_forecast(
             seen.add(key)
             similar_rounds.append(item)
 
-    reached = [r for r in FORECAST_LAYERS if r <= point_top] if point_top is not None else []
+    reached = [r for r in forecast_layers if r <= point_top] if point_top is not None else []
     n_eff_values = [estimates.get(l, {}).get("n_eff", 0.0) for l in reached]
     n_eff_avg = round(sum(n_eff_values) / len(n_eff_values), 4) if n_eff_values else 0.0
 
@@ -372,11 +455,16 @@ def compute_forecast(
         "season_code": season.season_code if season else None,
         "attribute": canonical,
         "attribute_raw": raw_attribute,
+        "attribute_norm": canonical,
         "attribute_level": level,
         "attribute_note": attr_info.get("note"),
         "attribute_recognized": attribute_recognized,
         "strength_delta": delta,
         "delta_source": delta_info["source"],
+        "trigger": trigger,
+        "created_by": created_by,
+        "status": "draft",
+        "settings_snapshot": dict(cfg),
         "prediction": {
             "top_layer": {"point": point_top, "low": low_top, "high": high_top},
             "total_talismans": mid_sol["total_talismans"],
@@ -394,32 +482,45 @@ def compute_forecast(
         "warnings": warnings,
         "rule_version": RULE_VERSION,
         "high_cost_mode": high_cost_mode,
+        "settings": dict(cfg),
         "budget": {
             "participants": int(participants),
             "talismans_per_person": int(talismans_per_person),
             "total_talismans": N,
             "max_failures": max_failures,
-            "max_total_minutes": MAX_TOTAL_MINUTES,
-            "max_forecast_layer": FORECAST_MAX_LAYER,
-            "base_low_layer_minutes": BASE_LOW_LAYER_MINUTES,
+            "max_total_minutes": max_total_minutes,
+            "max_forecast_layer": max_forecast_layer,
+            "base_low_layer_minutes": base_minutes,
+            "low_layer_start": int(cfg["low_layer_start"]),
+            "low_layer_minutes": float(cfg["low_layer_minutes"]),
+            "deep_layer_minutes": time_settings[1.0],
+            "multi_attempt_minutes": time_settings[1.5],
+            "exclude_first_n_rounds": first_n_excluded,
             "high_cost_mode": high_cost_mode,
+            "talismans_used": mid_sol["total_talismans"],
+            "talismans_remaining": N - mid_sol["total_talismans"],
+            "failures_used": mid_sol["failures_used"],
+            "failures_remaining": round(max_failures - float(mid_sol["failures_used"]), 2),
+            "time_used": mid_sol["total_time_minutes"],
+            "time_remaining": round(max_total_minutes - float(mid_sol["total_time_minutes"]), 2),
         },
     }
 
+    interpreter = get_interpreter(cfg)
+    interpretation = interpreter.interpret(result)
+    interpretation["enabled"] = bool(cfg.get("llm_enabled"))
+    result["interpreter"] = interpretation
+
     if persist:
-        row = (
-            db.query(TalismanForecast)
-            .filter(
-                TalismanForecast.round_id == round_id,
-                TalismanForecast.rule_version == RULE_VERSION,
-                TalismanForecast.status == "draft",
-            )
-            .order_by(TalismanForecast.id.desc())
-            .first()
-        )
-        if row is None:
-            row = TalismanForecast(round_id=round_id, rule_version=RULE_VERSION, status="draft")
-            db.add(row)
+        # 每次运行新增一条草稿记录，历史推断记录保持不变
+        row = TalismanForecast(round_id=round_id, rule_version=RULE_VERSION, status="draft")
+        db.add(row)
+        row.week_key = rnd.week_key
+        row.attribute_raw = raw_attribute
+        row.attribute_norm = canonical
+        row.settings_snapshot = dict(cfg)
+        row.trigger = trigger if trigger in {"manual", "auto"} else "auto"
+        row.created_by = created_by
         row.attribute_canonical = canonical
         row.attribute_level = level
         row.strength_delta = delta
@@ -440,12 +541,323 @@ def compute_forecast(
                 for k, v in solutions.items()
             },
             "budget": result["budget"],
+            "settings": dict(cfg),
         }
         row.per_layer_json = plan_rows
         row.similar_rounds_json = similar_rounds
         row.warnings_json = warnings
-        row.llm_status = "skipped"
+        row.llm_status = interpretation["status"] if cfg.get("llm_enabled") else "disabled"
+        row.llm_summary = interpretation.get("summary")
         db.commit()
+        db.refresh(row)
         result["forecast_id"] = row.id
+        result["last_run_at"] = row.created_at.isoformat() if row.created_at else None
 
     return result
+
+
+def _round_info(db: Session, rnd: AbyssRound) -> dict:
+    season = db.get(Season, rnd.season_id)
+    return {
+        "round_id": rnd.id,
+        "season_id": rnd.season_id,
+        "season_code": season.season_code if season else None,
+        "week_key": rnd.week_key,
+        "round_date": str(rnd.round_date),
+        "element": rnd.element,
+        "attribute_canonical": rnd.attribute_canonical,
+        "attribute_level": rnd.attribute_level,
+    }
+
+
+def forecast_lock_status(db: Session, rnd: AbyssRound, cfg: dict | None = None) -> dict:
+    """锁定期判断：本周截止时间之后、下一轮切换之前禁止新建推断。
+
+    截止时间由配置 lock_weekday/hour/minute 决定，按 round_date 所在自然周计算。
+    """
+    cfg = cfg or forecast_settings_service.get_settings(db)
+    if not cfg.get("lock_enabled", True):
+        return {"locked": False, "lock_at": None, "next_round_at": None, "message": None}
+    round_date = _as_date(rnd.round_date)
+    weekday = int(cfg.get("lock_weekday", 4))
+    hour = int(cfg.get("lock_hour", 21))
+    minute = int(cfg.get("lock_minute", 0))
+    monday = round_date - timedelta(days=round_date.weekday())
+    lock_at = datetime.combine(monday + timedelta(days=weekday), dt_time(hour, minute))
+    now = datetime.now()
+    if now < lock_at:
+        return {"locked": False, "lock_at": lock_at.isoformat(), "next_round_at": None, "message": None}
+    next_round = (
+        db.query(AbyssRound)
+        .filter(
+            AbyssRound.season_id == rnd.season_id,
+            AbyssRound.round_date > round_date,
+        )
+        .order_by(AbyssRound.round_date.asc())
+        .first()
+    )
+    next_round_at = None
+    if next_round is not None:
+        next_round_at = datetime.combine(_as_date(next_round.round_date), dt_time(0, 0))
+        if now >= next_round_at:
+            return {"locked": False, "lock_at": lock_at.isoformat(), "next_round_at": next_round_at.isoformat(), "message": None}
+    return {
+        "locked": True,
+        "lock_at": lock_at.isoformat(),
+        "next_round_at": next_round_at.isoformat() if next_round_at else None,
+        "message": "本周已结束，等待真实数据比对",
+    }
+
+
+def resolve_current_round(db: Session, round_id: int | None = None) -> AbyssRound:
+    """指定轮次优先；否则取活跃赛季最近一轮，再退化到全库最近一轮。"""
+    if round_id:
+        rnd = db.get(AbyssRound, int(round_id))
+        if rnd is None:
+            raise ValueError(f"轮次 {round_id} 不存在")
+        return rnd
+    active = db.query(Season).filter(Season.is_active == True).first()  # noqa: E712
+    q = db.query(AbyssRound)
+    if active is not None:
+        q = q.filter(AbyssRound.season_id == active.id)
+    rnd = q.order_by(AbyssRound.round_date.desc(), AbyssRound.id.desc()).first()
+    if rnd is None:
+        rnd = (
+            db.query(AbyssRound)
+            .order_by(AbyssRound.round_date.desc(), AbyssRound.id.desc())
+            .first()
+        )
+    if rnd is None:
+        raise ValueError("没有任何轮次，无法推断")
+    return rnd
+
+
+def latest_forecast_row(db: Session, round_id: int) -> TalismanForecast | None:
+    return (
+        db.query(TalismanForecast)
+        .filter(
+            TalismanForecast.round_id == int(round_id),
+            TalismanForecast.status == "draft",
+        )
+        .order_by(TalismanForecast.id.desc())
+        .first()
+    )
+
+
+def serialize_forecast_row(db: Session, row: TalismanForecast) -> dict:
+    """把落库的推断记录还原成与 compute_forecast 相同的响应结构。"""
+    rnd = db.get(AbyssRound, row.round_id)
+    plan_json = row.plan_json or {}
+    scenarios = plan_json.get("scenarios") or {}
+    budget = plan_json.get("budget") or {}
+    settings_snapshot = row.settings_snapshot or plan_json.get("settings") or forecast_settings_service.get_settings(db)
+    week_key = row.week_key or (rnd.week_key if rnd else None)
+    attribute_raw = row.attribute_raw or (rnd.element if rnd else None)
+    attribute_norm = row.attribute_norm or row.attribute_canonical
+
+    # 兼容升级前落库的旧记录：补齐新增的预算余量字段
+    snap = settings_snapshot
+    max_layer = int(snap.get("max_forecast_layer") or 74)
+    low_start = int(snap.get("low_layer_start") or 50)
+    low_minutes = float(snap.get("low_layer_minutes") or 1.0)
+    base_minutes = max(0.0, (settings.ABYSS_LAYER_MIN - low_start) * low_minutes)
+    max_failures = float(snap.get("max_failures") or 5.0)
+    max_total_minutes = float(snap.get("max_total_minutes") or 60.0)
+    total_budget = int(snap.get("weekly_talisman_budget") or 100)
+    derived_budget = {
+        "participants": DEFAULT_PARTICIPANTS,
+        "talismans_per_person": int(snap.get("talismans_per_person") or 1),
+        "total_talismans": total_budget,
+        "max_failures": max_failures,
+        "max_total_minutes": max_total_minutes,
+        "max_forecast_layer": max_layer,
+        "base_low_layer_minutes": base_minutes,
+        "low_layer_start": low_start,
+        "low_layer_minutes": low_minutes,
+        "deep_layer_minutes": float(snap.get("deep_layer_minutes") or 2.5),
+        "multi_attempt_minutes": float(snap.get("multi_attempt_minutes") or 5.0),
+        "exclude_first_n_rounds": int(snap.get("exclude_first_n_rounds") or 3),
+        "high_cost_mode": snap.get("high_cost_mode") or "prefer_talisman",
+        "talismans_used": row.total_talismans or 0,
+        "talismans_remaining": total_budget - int(row.total_talismans or 0),
+        "failures_used": row.failures_used or 0,
+        "failures_remaining": round(max_failures - float(row.failures_used or 0), 2),
+        "time_used": row.total_time_minutes or 0,
+        "time_remaining": round(max_total_minutes - float(row.total_time_minutes or 0), 2),
+    }
+    derived_budget.update(budget)
+    budget = derived_budget
+
+    def _scenario_value(name: str, key: str, default=None):
+        return (scenarios.get(name) or {}).get(key, default)
+
+    talisman_values = [
+        _scenario_value("low", "total_talismans", row.total_talismans),
+        row.total_talismans,
+        _scenario_value("high", "total_talismans", row.total_talismans),
+    ]
+    time_values = [
+        _scenario_value("low", "total_time_minutes", row.total_time_minutes),
+        row.total_time_minutes,
+        _scenario_value("high", "total_time_minutes", row.total_time_minutes),
+    ]
+    talisman_values = [v for v in talisman_values if v is not None]
+    time_values = [v for v in time_values if v is not None]
+    canonical = row.attribute_canonical
+
+    return {
+        "round_id": row.round_id,
+        "week_key": week_key,
+        "round_date": str(rnd.round_date) if rnd else None,
+        "season_code": (db.get(Season, rnd.season_id).season_code if rnd else None),
+        "attribute": attribute_norm,
+        "attribute_raw": attribute_raw,
+        "attribute_norm": attribute_norm,
+        "attribute_level": row.attribute_level,
+        "attribute_note": (rnd.attribute_note if rnd else None),
+        "attribute_recognized": bool(attribute_norm) and attribute_norm != "other",
+        "strength_delta": row.strength_delta,
+        "delta_source": row.delta_source,
+        "trigger": row.trigger or "auto",
+        "created_by": row.created_by,
+        "status": row.status,
+        "settings_snapshot": settings_snapshot,
+        "prediction": {
+            "top_layer": {
+                "point": row.predicted_top_layer,
+                "low": row.top_layer_low,
+                "high": row.top_layer_high,
+            },
+            "total_talismans": row.total_talismans,
+            "total_talismans_range": [min(talisman_values), max(talisman_values)] if talisman_values else None,
+            "total_time_minutes": row.total_time_minutes,
+            "total_time_range": [min(time_values), max(time_values)] if time_values else None,
+            "failures_used": row.failures_used,
+            "confidence": row.confidence,
+            "confidence_score": row.confidence_score,
+            "n_eff": row.n_eff,
+            "matched_rounds": row.matched_rounds,
+        },
+        "plan": row.per_layer_json or [],
+        "similar_rounds": row.similar_rounds_json or [],
+        "warnings": row.warnings_json or [],
+        "rule_version": row.rule_version,
+        "high_cost_mode": budget.get("high_cost_mode"),
+        "settings": settings_snapshot,
+        "interpreter": {
+            "enabled": bool(settings_snapshot.get("llm_enabled")),
+            "provider": "rules",
+            "status": row.llm_status,
+            "summary": row.llm_summary,
+        },
+        "budget": budget,
+        "forecast_id": row.id,
+        "last_run_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+def get_current_forecast(db: Session, round_id: int | None = None) -> dict:
+    """本周推断结果：有落库记录用最新一条；没有且未锁定时现场跑一次。"""
+    rnd = resolve_current_round(db, round_id)
+    cfg = forecast_settings_service.get_settings(db)
+    lock = forecast_lock_status(db, rnd, cfg)
+    row = latest_forecast_row(db, rnd.id)
+    stale = row is not None and not row.settings_snapshot and not (row.plan_json or {}).get("settings")
+    if row is None or stale:
+        if lock["locked"]:
+            return {
+                "round": _round_info(db, rnd),
+                "generated": False,
+                "locked": True,
+                "lock": lock,
+                "forecast": None,
+            }
+        result = compute_forecast(db, rnd.id, persist=True, settings_override=cfg, trigger="auto")
+        return {
+            "round": _round_info(db, rnd),
+            "generated": True,
+            "locked": False,
+            "lock": lock,
+            "forecast": result,
+        }
+    return {
+        "round": _round_info(db, rnd),
+        "generated": False,
+        "locked": lock["locked"],
+        "lock": lock,
+        "forecast": serialize_forecast_row(db, row),
+    }
+
+
+def get_current_layers(db: Session, round_id: int | None = None) -> dict:
+    """逐层明细：与本周推断同源；锁定期内无记录时返回空表但保持可查询。"""
+    payload = get_current_forecast(db, round_id)
+    forecast = payload.get("forecast") or {}
+    return {
+        "round": payload["round"],
+        "generated": payload["generated"],
+        "locked": payload.get("locked", False),
+        "lock": payload.get("lock"),
+        "settings": forecast.get("settings") or forecast_settings_service.get_settings(db),
+        "budget": forecast.get("budget") or {},
+        "last_run_at": forecast.get("last_run_at"),
+        "layers": forecast.get("plan") or [],
+    }
+
+
+def run_forecast(db: Session, round_id: int | None = None, created_by: str | None = None) -> dict:
+    """手动重跑：锁定期内拒绝；否则新增一条 manual 推断记录。"""
+    rnd = resolve_current_round(db, round_id)
+    cfg = forecast_settings_service.get_settings(db)
+    lock = forecast_lock_status(db, rnd, cfg)
+    if lock["locked"]:
+        raise ForecastLockedError(lock["message"])
+    result = compute_forecast(
+        db, rnd.id, persist=True, settings_override=cfg, trigger="manual", created_by=created_by
+    )
+    result["lock"] = lock
+    return {
+        "round": _round_info(db, rnd),
+        "generated": True,
+        "locked": False,
+        "lock": lock,
+        "forecast": result,
+    }
+
+
+def list_forecast_records(
+    db: Session,
+    week_key: str | None = None,
+    round_id: int | None = None,
+    limit: int = 50,
+) -> list[dict]:
+    """推断记录列表，支持按周次或轮次查询（新→旧）。"""
+    q = db.query(TalismanForecast)
+    if week_key:
+        q = q.filter(TalismanForecast.week_key == week_key)
+    if round_id is not None:
+        q = q.filter(TalismanForecast.round_id == int(round_id))
+    rows = q.order_by(TalismanForecast.id.desc()).limit(max(1, min(int(limit), 500))).all()
+    out = []
+    for row in rows:
+        rnd = db.get(AbyssRound, row.round_id)
+        out.append({
+            "id": row.id,
+            "round_id": row.round_id,
+            "week_key": row.week_key or (rnd.week_key if rnd else None),
+            "round_date": str(rnd.round_date) if rnd else None,
+            "season_code": (db.get(Season, rnd.season_id).season_code if rnd else None),
+            "attribute_raw": row.attribute_raw or (rnd.element if rnd else None),
+            "attribute_norm": row.attribute_norm or row.attribute_canonical,
+            "attribute_level": row.attribute_level,
+            "trigger": row.trigger or "auto",
+            "created_by": row.created_by,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+            "status": row.status,
+            "predicted_top_layer": row.predicted_top_layer,
+            "total_talismans": row.total_talismans,
+            "total_time_minutes": row.total_time_minutes,
+            "confidence": row.confidence,
+            "settings_snapshot": row.settings_snapshot,
+        })
+    return out
