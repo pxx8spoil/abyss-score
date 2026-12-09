@@ -39,6 +39,9 @@
             <template v-if="preview.level_scheme === 'legacy'"> · 旧方案（三档）</template>
           </span>
           <span v-if="preview.folded" class="tip">· 已触发折算：{{ preview.note }}</span>
+          <span v-if="preview.level_scheme === 'legacy' && preview.level_scored" class="tip">
+            · 分值制 {{ preview.level_scored }}（{{ preview.scored_score ?? '—' }} 分）
+          </span>
           <span v-if="!preview.overflow && preview.level_scheme === 'multi_tier' && preview.level !== 'other'" class="tip">
             · 窗口 ±{{ preview.level_window_default }}
             <template v-if="(preview.window_levels || []).length">
@@ -149,6 +152,15 @@
             <span v-if="forecast.attribute_score !== undefined && forecast.attribute_score !== null" class="tip">
               · {{ forecast.attribute_score }} 分
             </span>
+            <el-tag
+              v-if="forecast.level_scheme === 'legacy' && forecast.attribute_level_scored"
+              type="info"
+              effect="plain"
+              size="small"
+              style="margin-left: 6px"
+            >
+              分值制 {{ forecast.attribute_level_scored }}
+            </el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="折算说明">{{ forecast.attribute_note || '—' }}</el-descriptions-item>
           <el-descriptions-item label="强度修正">
@@ -204,6 +216,9 @@
               <div class="tip">
                 窗口 ±{{ row.level_window ?? 0 }} ·
                 样本 {{ row.sample_count ?? 0 }} 条<span v-if="row.same_level_sample_count !== undefined"> / 同级 {{ row.same_level_sample_count }}</span>
+              </div>
+              <div v-if="forecast && forecast.level_scheme === 'legacy' && forecast.attribute_level_scored" class="tip">
+                分值制目标档 {{ forecast.attribute_level_scored }}
               </div>
               <div v-if="row.level_window_extended" class="warn-text">
                 额外放宽 {{ row.level_relax_steps }} 档至 ±{{ row.level_window }}

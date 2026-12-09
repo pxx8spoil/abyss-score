@@ -208,6 +208,9 @@ def compute_forecast(
     canonical = attr_info["canonical"]
     level = attr_info["level"]
     attribute_recognized = bool(attr_info["recognized"])
+    scored_info = attributes.normalize_attribute(
+        raw_attribute, cfg, tier={**tier_config, "level_scheme": "multi_tier"}
+    )
 
     delta_info = get_season_delta(db, rnd.season_id)
     delta = float(delta_info["delta"])
@@ -486,6 +489,7 @@ def compute_forecast(
         "attribute_raw": raw_attribute,
         "attribute_norm": canonical,
         "attribute_level": level,
+        "attribute_level_scored": scored_info.get("level"),
         "attribute_score": attr_info.get("score"),
         "attribute_overflow": bool(attr_info.get("overflow")),
         "level_scheme": attributes.level_scheme(tier_config),
@@ -939,6 +943,10 @@ def serialize_forecast_row(db: Session, row: TalismanForecast) -> dict:
     talisman_values = [v for v in talisman_values if v is not None]
     time_values = [v for v in time_values if v is not None]
     canonical = row.attribute_canonical
+    tier_config = attribute_config_service.get_config(db)
+    scored_info = attributes.normalize_attribute(
+        attribute_raw, None, tier={**tier_config, "level_scheme": "multi_tier"}
+    )
 
     return {
         "round_id": row.round_id,
@@ -949,6 +957,9 @@ def serialize_forecast_row(db: Session, row: TalismanForecast) -> dict:
         "attribute_raw": attribute_raw,
         "attribute_norm": attribute_norm,
         "attribute_level": row.attribute_level,
+        "attribute_level_scored": scored_info.get("level"),
+        "attribute_score": scored_info.get("score"),
+        "level_scheme": attributes.level_scheme(tier_config),
         "attribute_note": (rnd.attribute_note if rnd else None),
         "attribute_recognized": bool(attribute_norm) and attribute_norm != "other",
         "strength_delta": row.strength_delta,

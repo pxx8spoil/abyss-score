@@ -191,11 +191,17 @@
           <div><span class="tip">原文：</span>{{ trialResult.raw }}</div>
           <div><span class="tip">规范属性：</span><strong>{{ trialResult.canonical }}</strong></div>
           <div>
-            <span class="tip">等级：</span>
-            <el-tag :type="levelType(trialResult.level)" size="small">{{ trialResult.level }}</el-tag>
-            <span class="tip">{{ trialResult.level_scheme === 'legacy' ? '旧方案（三档）' : '分值制' }}</span>
+            <span class="tip">当前方案：</span>
+            <span>{{ trialResult.level_scheme === 'legacy' ? '旧方案（三档）' : '分值制' }} →</span>
+            <el-tag :type="levelType(trialResult.level)" size="small" style="margin-left: 4px">{{ trialResult.level }}</el-tag>
             <span class="tip">分值：</span>{{ trialResult.score ?? '—' }} 分
             <span v-if="trialResult.note" class="fold-note">{{ trialResult.note }}</span>
+          </div>
+          <div>
+            <span class="tip">分值制：</span>
+            <el-tag type="info" effect="plain" size="small">{{ trialResult.level_scored || '—' }}</el-tag>
+            <span class="tip">（{{ trialResult.scored_score ?? '—' }} 分）</span>
+            <span class="tip">旧方案：{{ trialResult.level_legacy || '—' }}</span>
           </div>
           <div v-if="trialResult.components?.length">
             <span class="tip">拆分：</span>

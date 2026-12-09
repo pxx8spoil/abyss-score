@@ -52,6 +52,8 @@
 
 判定按 `score = top1_count × top1_score + top2_count × top2_score` 落在哪个 `score_min ~ score_max` 区间，不穷举组合，因此 2 top1 + 2 top2（8 分，超出游戏上限）也会归入 SS+。分值权重、区间、档位名和 rank 均存于 `attribute_tier_config`，属性配置页可改。旧配置里的 top0~top5/other 会在读取时自动迁移为新名称，幂等并写入配置变更日志。
 
+两套命名对照：旧方案 `top1 ≈ SS`，`top2 ≈ S~C`（按分值落档），`other ≈ D`，不是严格一一对应。试算接口始终同时返回 `level_legacy` 与 `level_scored`，页面并列展示。
+
 规范化规则：
 
 - 去首尾空格、统一全半角；

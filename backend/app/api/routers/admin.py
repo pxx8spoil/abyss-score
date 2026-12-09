@@ -790,6 +790,8 @@ def preview_attribute_config(payload: dict, db: Session = Depends(get_db)):
     except ValueError as e:
         raise HTTPException(400, str(e))
     info = attributes.normalize_attribute(raw, tier=tier)
+    legacy_info = attributes.normalize_attribute(raw, tier={**tier, "level_scheme": "legacy"})
+    scored_info = attributes.normalize_attribute(raw, tier={**tier, "level_scheme": "multi_tier"})
     level_counts = _level_sample_counts(db, tier)
     min_samples = int(tier.get("min_samples_per_tier") or 0)
     same_count = level_counts.get(info["level"], 0)
@@ -810,6 +812,9 @@ def preview_attribute_config(payload: dict, db: Session = Depends(get_db)):
         **info,
         "folded": bool(info.get("note")),
         "level_label": {"other": "无法识别（other）"}.get(info["level"], info["level"]),
+        "level_legacy": legacy_info.get("level"),
+        "level_scored": scored_info.get("level"),
+        "scored_score": scored_info.get("score"),
         "level_counts": level_counts,
         "level_scheme": attributes.level_scheme(tier),
         "min_samples_per_tier": min_samples,
