@@ -459,6 +459,7 @@ def compute_forecast(
         "attribute_norm": canonical,
         "attribute_level": level,
         "attribute_note": attr_info.get("note"),
+        "attribute_unrecognized": attr_info.get("unrecognized") or [],
         "attribute_recognized": attribute_recognized,
         "strength_delta": delta,
         "delta_source": delta_info["source"],
@@ -847,16 +848,47 @@ def get_current_layers(db: Session, round_id: int | None = None) -> dict:
     }
 
 
-def run_forecast(db: Session, round_id: int | None = None, created_by: str | None = None) -> dict:
-    """手动重跑：锁定期内拒绝；否则新增一条 manual 推断记录。"""
+def run_forecast(
+    db: Session,
+    round_id: int | None = None,
+    created_by: str | None = None,
+    attribute_raw: str | None = None,
+    save_attribute: bool = False,
+) -> dict:
+    """手动重跑：锁定期内拒绝；否则新增一条 manual 推断记录。
+
+    attribute_raw 传入时覆盖本轮属性用于本次推断；save_attribute=True 才回写
+    abyss_rounds.element（默认不回写）。
+    """
     rnd = resolve_current_round(db, round_id)
     cfg = forecast_settings_service.get_settings(db)
     lock = forecast_lock_status(db, rnd, cfg)
     if lock["locked"]:
         raise ForecastLockedError(lock["message"])
+    attribute = None
+    if attribute_raw is not None:
+        attribute = str(attribute_raw).strip()
+        if not attribute:
+            raise ValueError("请输入本周属性，例如：雷+水+风")
     result = compute_forecast(
-        db, rnd.id, persist=True, settings_override=cfg, trigger="manual", created_by=created_by
+        db,
+        rnd.id,
+        attribute=attribute,
+        persist=True,
+        settings_override=cfg,
+        trigger="manual",
+        created_by=created_by,
     )
+    attribute_saved = False
+    if attribute and save_attribute:
+        rnd.element = attribute
+        rnd.attribute_canonical = result.get("attribute_norm")
+        rnd.attribute_level = result.get("attribute_level")
+        rnd.attribute_note = result.get("attribute_note")
+        db.commit()
+        db.refresh(rnd)
+        attribute_saved = True
+    result["attribute_saved"] = attribute_saved
     result["lock"] = lock
     return {
         "round": _round_info(db, rnd),
@@ -864,6 +896,8 @@ def run_forecast(db: Session, round_id: int | None = None, created_by: str | Non
         "locked": False,
         "lock": lock,
         "forecast": result,
+        "unrecognized": result.get("attribute_unrecognized") or [],
+        "attribute_saved": attribute_saved,
         "recomputed": False,
         "recomputed_note": None,
         "source_record_id": result.get("forecast_id"),

@@ -690,11 +690,29 @@ def get_forecast_current_layers(round_id: int | None = None, db: Session = Depen
 
 
 @admin_router.post("/forecast/run")
-def run_forecast(round_id: int | None = None, created_by: str | None = None, db: Session = Depends(get_db)):
-    """按当前规则重新推断；锁定期返回 403。"""
+def run_forecast(
+    round_id: int | None = None,
+    created_by: str | None = None,
+    attribute_raw: str | None = None,
+    attribute: str | None = None,
+    save_attribute: bool = False,
+    db: Session = Depends(get_db),
+):
+    """按当前规则重新推断；锁定期返回 403。
+
+    attribute_raw（或 attribute）传入时覆盖本轮属性用于本次推断；
+    默认不回写 abyss_rounds.element，传 save_attribute=true 才回写。
+    """
     from app.services.talisman_forecast import service as forecast_service
+    raw_attribute = attribute_raw if attribute_raw is not None else attribute
     try:
-        return forecast_service.run_forecast(db, round_id, created_by=created_by)
+        return forecast_service.run_forecast(
+            db,
+            round_id,
+            created_by=created_by,
+            attribute_raw=raw_attribute,
+            save_attribute=bool(save_attribute),
+        )
     except forecast_service.ForecastLockedError as e:
         raise HTTPException(403, str(e))
     except ValueError as e:

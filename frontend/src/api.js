@@ -122,7 +122,8 @@ export const apiRecomputeRound = (roundId) => http.post('/admin/results/recomput
 // 符数推断
 export const apiForecastCurrent = (roundId) => http.get('/admin/forecast/current', { params: { round_id: roundId } })
 export const apiForecastLayers = (roundId) => http.get('/admin/forecast/current/layers', { params: { round_id: roundId } })
-export const apiForecastRun = (roundId, createdBy) => http.post('/admin/forecast/run', null, { params: { round_id: roundId, created_by: createdBy } })
+export const apiForecastRun = (roundId, createdBy, options = {}) =>
+  http.post('/admin/forecast/run', null, { params: { round_id: roundId, created_by: createdBy, ...options } })
 export const apiForecastRecords = (params) => http.get('/admin/forecast/records', { params })
 export const apiForecastSettings = () => http.get('/admin/forecast/settings')
 export const apiUpdateForecastSettings = (payload) => http.put('/admin/forecast/settings', payload)

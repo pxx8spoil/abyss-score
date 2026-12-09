@@ -9,10 +9,44 @@
             <span v-if="lastRun"> · 上次运行：{{ lastRun }}</span>
           </div>
         </div>
-        <div class="actions">
-          <el-button type="primary" :loading="running" :disabled="locked" @click="rerun">重新推断</el-button>
-        </div>
       </div>
+
+      <div class="attr-bar">
+        <span class="attr-label">本周属性</span>
+        <el-input
+          v-model="attributeInput"
+          placeholder="例如：雷+水+风"
+          clearable
+          style="max-width: 320px"
+          @input="schedulePreview"
+        />
+        <el-checkbox v-model="saveAttribute">同时更新本周属性</el-checkbox>
+        <el-button type="primary" :loading="running" :disabled="locked" @click="runForecast">推断</el-button>
+        <span v-if="locked && lock" class="tip">锁定至 {{ formatTime(lock.unlock_at) }} 解锁</span>
+      </div>
+      <div v-if="preview" class="attr-preview">
+        <template v-if="preview.recognized">
+          <el-tag size="small" :type="preview.level === 'top1' ? 'danger' : 'success'">{{ preview.canonical }}</el-tag>
+          <span class="tip">等级 {{ preview.level_label || preview.level }}</span>
+          <span v-if="preview.folded" class="tip">· 已触发折算：{{ preview.note }}</span>
+          <span v-if="(preview.unrecognized || []).length" class="warn-text">
+            · 未识别：{{ preview.unrecognized.join('、') }}（按 other 处理）
+          </span>
+        </template>
+        <span v-else class="warn-text">
+          无法识别，将按 other 处理<span v-if="(preview.unrecognized || []).length">；未识别：{{ preview.unrecognized.join('、') }}</span>
+        </span>
+      </div>
+
+      <el-alert
+        v-if="forecastUnrecognized.length"
+        type="error"
+        :closable="false"
+        show-icon
+        class="block"
+        title="部分属性未识别，将按 other 处理"
+        :description="forecastUnrecognized.join('、')"
+      />
 
       <el-alert
         v-if="locked"
@@ -141,9 +175,10 @@
 </template>
 
 <script setup>
-import { ref, computed, watch } from 'vue'
-import { ElMessage } from 'element-plus'
-import { apiForecastCurrent, apiForecastRun } from '../../api'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { apiForecastCurrent, apiForecastRun, apiPreviewForecastAttribute } from '../../api'
 import { useSeasonStore } from '../../stores/season'
 import { useIdentityStore } from '../../stores/identity'
 
@@ -152,11 +187,18 @@ const identity = useIdentityStore()
 const loading = ref(false)
 const running = ref(false)
 const data = ref(null)
+const attributeInput = ref('')
+const saveAttribute = ref(false)
+const preview = ref(null)
+let previewTimer = null
 
 const roundId = computed(() => season.currentRoundId)
 const round = computed(() => data.value?.round || null)
 const forecast = computed(() => data.value?.forecast || null)
 const warnings = computed(() => forecast.value?.warnings || [])
+const forecastUnrecognized = computed(() => forecast.value?.attribute_unrecognized || [])
+const savedAttribute = computed(() => round.value?.element || '')
+const attributeDirty = computed(() => attributeInput.value.trim() !== savedAttribute.value.trim())
 
 const lastRun = computed(() => formatTime(forecast.value?.last_run_at))
 const locked = computed(() => !!data.value?.locked)
@@ -245,6 +287,9 @@ async function load() {
   try {
     // roundId 未就绪时交给后端取当前赛季最近一轮
     data.value = await apiForecastCurrent(roundId.value || undefined)
+    attributeInput.value = savedAttribute.value
+    preview.value = null
+    if (attributeInput.value) schedulePreview()
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
@@ -252,17 +297,78 @@ async function load() {
   }
 }
 
-async function rerun() {
+function schedulePreview() {
+  clearTimeout(previewTimer)
+  if (!attributeInput.value.trim()) {
+    preview.value = null
+    return
+  }
+  previewTimer = setTimeout(runPreview, 350)
+}
+
+async function runPreview() {
+  const raw = attributeInput.value.trim()
+  if (!raw) {
+    preview.value = null
+    return
+  }
+  try {
+    preview.value = await apiPreviewForecastAttribute({ raw })
+  } catch (e) {
+    preview.value = null
+  }
+}
+
+async function runForecast() {
+  const raw = attributeInput.value.trim()
+  if (!raw) {
+    ElMessage.warning('请输入本周属性，例如：雷+水+风')
+    return
+  }
   running.value = true
   try {
-    data.value = await apiForecastRun(roundId.value || undefined, identity.label || 'admin')
-    ElMessage.success('已按当前规则重新推断')
+    data.value = await apiForecastRun(roundId.value || undefined, identity.label || 'admin', {
+      attribute_raw: raw,
+      save_attribute: saveAttribute.value,
+    })
+    const unrecognized = data.value?.unrecognized || []
+    if (unrecognized.length) {
+      ElMessage.warning(`部分属性未识别，将按 other 处理：${unrecognized.join('、')}`)
+    } else {
+      ElMessage.success('已按本周属性重新推断')
+    }
   } catch (e) {
     ElMessage.error(e.message)
   } finally {
     running.value = false
   }
 }
+
+function handleBeforeUnload(e) {
+  if (!attributeDirty.value) return
+  e.preventDefault()
+  e.returnValue = ''
+}
+
+onMounted(() => window.addEventListener('beforeunload', handleBeforeUnload))
+onUnmounted(() => {
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+  clearTimeout(previewTimer)
+})
+
+onBeforeRouteLeave(async () => {
+  if (!attributeDirty.value) return true
+  try {
+    await ElMessageBox.confirm('本周属性有未保存的修改，确定离开？', '提示', {
+      type: 'warning',
+      confirmButtonText: '离开',
+      cancelButtonText: '留在本页',
+    })
+    return true
+  } catch {
+    return false
+  }
+})
 
 function fmt(v) {
   if (v === null || v === undefined || v === '') return '—'
@@ -292,6 +398,11 @@ watch(roundId, load, { immediate: true })
 
 <style scoped>
 .head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.attr-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 12px 0 4px; }
+.attr-label { font-weight: 600; }
+.attr-preview { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13px; margin-bottom: 8px; }
+.attr-preview .tip { color: #909399; }
+.warn-text { color: #f56c6c; }
 .head h2 { margin: 0; }
 .sub { color: #909399; font-size: 13px; margin-top: 6px; }
 .block { margin: 12px 0; }
