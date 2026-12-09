@@ -10,7 +10,6 @@ import unicodedata
 from sqlalchemy.orm import Session
 
 from app.models.abyss_round import AbyssRound
-from app.services.talisman_forecast.constants import top2_to_top1_threshold
 
 TOP1 = {"愈战愈勇", "忍术"}
 TOP2 = {"雷系", "风系", "水系", "火系", "武器", "同舟共济"}
@@ -32,6 +31,24 @@ ALIASES = {
 
 DEFAULT_SUFFIX_RULES = ["强化", "·强化", "强化版"]
 DEFAULT_THRESHOLD = 3
+
+# 多档分值制默认规则：1 个 top1 = 3 分，1 个 top2 = 1 分
+DEFAULT_TOP1_SCORE = 3
+DEFAULT_TOP2_SCORE = 1
+DEFAULT_TIER_RULES = [
+    {"name": "top0", "rank": 0, "score_min": 6, "score_max": 999},
+    {"name": "top1", "rank": 1, "score_min": 5, "score_max": 5},
+    {"name": "top2", "rank": 2, "score_min": 4, "score_max": 4},
+    {"name": "top3", "rank": 3, "score_min": 3, "score_max": 3},
+    {"name": "top4", "rank": 4, "score_min": 2, "score_max": 2},
+    {"name": "top5", "rank": 5, "score_min": 1, "score_max": 1},
+    {"name": "other", "rank": 6, "score_min": 0, "score_max": 0, "fallback": True},
+]
+DEFAULT_MIN_SAMPLES_PER_TIER = 8
+LEVEL_SCHEMES = ("legacy", "multi_tier")
+# 游戏规则：一队最多 3 个属性，分值上限 2×top1 + 1×top2 = 7
+MAX_ATTRIBUTES = 3
+MAX_LEVEL_SCORE = DEFAULT_TOP1_SCORE * 2 + DEFAULT_TOP2_SCORE
 
 # 复合属性分隔符：+、＋、顿号、中英文逗号/分号、斜杠、空白、以及“和”
 _SPLIT_RE = re.compile(r"[+＋、,，;；/\s]+|和")
@@ -116,6 +133,9 @@ def split_attribute(raw: str | None, top2_rules: dict | None = None, tier: dict 
             "note": None,
             "recognized": False,
             "top2_count": 0,
+            "score": 0,
+            "overflow": False,
+            "overflow_message": None,
         }
     _top1, top2, aliases, suffixes = _tier_parts(tier)
     known = _top1 | top2
@@ -140,19 +160,27 @@ def split_attribute(raw: str | None, top2_rules: dict | None = None, tier: dict 
             "note": None,
             "recognized": False,
             "top2_count": 0,
+            "score": 0,
+            "overflow": False,
+            "overflow_message": None,
         }
+    overflow = len(components) > MAX_ATTRIBUTES
+    overflow_message = (
+        f"检测到 {len(components)} 个属性，超出上限 {MAX_ATTRIBUTES} 个"
+        if overflow else None
+    )
     canonical = "+".join(components)
-    level = attribute_level(canonical, tier=tier)
+    level = level_from_components(components, tier)
     note = None
-    # 按配置决定多少个 top2 折算 top1（默认 3 个及以上）
-    if tier is not None:
-        threshold = int(tier.get("top2_to_top1_threshold") or DEFAULT_THRESHOLD)
-    else:
-        threshold = top2_to_top1_threshold(top2_rules)
+    scheme = level_scheme(tier)
     top2_count = len(set(components) & top2)
-    if threshold and top2_count >= threshold and level != "top1":
-        level = "top1"
-        note = f"{top2_count}×top2 折算 top1"
+    # 旧规则：top2 折算 top1。保留开关，默认关闭；仅 legacy 方案且显式启用时生效
+    fold_enabled = bool(tier.get("fold_top2_enabled")) if tier is not None else False
+    if fold_enabled and scheme == "legacy":
+        threshold = int(tier.get("top2_to_top1_threshold") or DEFAULT_THRESHOLD)
+        if threshold and top2_count >= threshold and level != "top1":
+            level = "top1"
+            note = f"{top2_count}×top2 折算 top1"
     return {
         "raw": raw,
         "components": components,
@@ -162,6 +190,9 @@ def split_attribute(raw: str | None, top2_rules: dict | None = None, tier: dict 
         "note": note,
         "recognized": True,
         "top2_count": top2_count,
+        "score": level_score(components, tier),
+        "overflow": overflow,
+        "overflow_message": overflow_message,
     }
 
 
@@ -182,16 +213,65 @@ def attribute_components(canonical: str | None) -> set[str]:
     return {p for p in str(canonical).split("+") if p and p != "other"}
 
 
-def attribute_level(canonical: str | None, tier: dict | None = None) -> str:
-    components = attribute_components(canonical)
-    if not components:
+def level_scheme(tier: dict | None) -> str:
+    scheme = str((tier or {}).get("level_scheme") or "legacy").strip()
+    return scheme if scheme in LEVEL_SCHEMES else "legacy"
+
+
+def _tier_rules(tier: dict | None) -> list[dict]:
+    rules = (tier or {}).get("tier_rules") or DEFAULT_TIER_RULES
+    out = []
+    for rule in rules:
+        if not isinstance(rule, dict):
+            continue
+        out.append({
+            "name": str(rule.get("name") or "").strip(),
+            "rank": int(rule.get("rank") if rule.get("rank") is not None else len(out)),
+            "score_min": int(rule.get("score_min") if rule.get("score_min") is not None else 0),
+            "score_max": int(rule.get("score_max") if rule.get("score_max") is not None else 999),
+            "fallback": bool(rule.get("fallback")),
+        })
+    return out
+
+
+def tier_rank_map(tier: dict | None) -> dict[str, int]:
+    return {rule["name"]: rule["rank"] for rule in _tier_rules(tier) if rule["name"]}
+
+
+def level_score(components: list[str] | set[str], tier: dict | None = None) -> int:
+    """分值制：top1 计 top1_score，top2 计 top2_score，其它 0 分。"""
+    values = set(components or [])
+    top1, top2, _aliases, _suffixes = _tier_parts(tier)
+    w1 = int((tier or {}).get("top1_score") if (tier or {}).get("top1_score") is not None else DEFAULT_TOP1_SCORE)
+    w2 = int((tier or {}).get("top2_score") if (tier or {}).get("top2_score") is not None else DEFAULT_TOP2_SCORE)
+    return len(values & top1) * w1 + len(values & top2) * w2
+
+
+def level_from_components(components: list[str] | set[str], tier: dict | None = None) -> str:
+    """按配置方案把已解析组件映射为等级名（默认 legacy）。"""
+    values = set(components or [])
+    if not values:
         return "other"
     top1, top2, _aliases, _suffixes = _tier_parts(tier)
-    if components & top1:
-        return "top1"
-    if components & top2:
-        return "top2"
-    return "other"
+    if level_scheme(tier) == "legacy":
+        if values & top1:
+            return "top1"
+        if values & top2:
+            return "top2"
+        return "other"
+    score = level_score(values, tier)
+    rules = _tier_rules(tier)
+    fallback = next((r["name"] for r in rules if r.get("fallback")), "other")
+    for rule in sorted(rules, key=lambda r: r["rank"]):
+        if rule.get("fallback"):
+            continue
+        if rule["score_min"] <= score <= rule["score_max"]:
+            return rule["name"]
+    return fallback
+
+
+def attribute_level(canonical: str | None, tier: dict | None = None) -> str:
+    return level_from_components(attribute_components(canonical), tier)
 
 
 def backfill_round_attributes(

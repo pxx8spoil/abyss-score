@@ -22,7 +22,7 @@ from app.services.talisman_forecast.constants import (
     SHRINK_K,
     TIME_DECAY_WEEKS,
 )
-from app.services.talisman_forecast.attributes import attribute_components
+from app.services.talisman_forecast.attributes import attribute_components, tier_rank_map
 
 # (桶标识, 权重键, 退化级别)
 BUCKETS = [
@@ -84,6 +84,7 @@ class _Context:
         infos: dict[int, dict],
         samples: list[dict],
         first_n_excluded: int = FIRST_N_ROUNDS_EXCLUDED,
+        tier_config: dict | None = None,
     ):
         self.target_id = target_id
         self.target_date = target_date
@@ -95,7 +96,48 @@ class _Context:
         self.configs = configs
         self.infos = infos
         self.first_n_excluded = int(first_n_excluded)
+        self.tier_config = tier_config or {}
+        self.min_samples = int(self.tier_config.get("min_samples_per_tier") or 0)
+        self.level_ranks = tier_rank_map(self.tier_config)
         self.eligible = self._build_eligible(samples)
+        (
+            self.level_window,
+            self.level_relax_steps,
+            self.same_level_sample_count,
+            self.level_sample_count,
+        ) = self._resolve_level_window()
+
+    def _resolve_level_window(self) -> tuple[set[str] | None, int, int, int]:
+        """按目标等级全库样本量确定放宽档数，再用于整周所有层。
+
+        返回 (允许的等级集合, 放宽档数, 同等级样本数, 放宽后样本数)。
+        """
+        if not self.level:
+            return None, 0, 0, 0
+        same_count = sum(
+            1 for s in self.eligible if s.get("attribute_level") == self.level
+        )
+        scheme = str(self.tier_config.get("level_scheme") or "legacy")
+        if (scheme != "multi_tier" or self.min_samples <= 0
+                or same_count >= self.min_samples):
+            return {self.level}, 0, same_count, same_count
+        target_rank = self.level_ranks.get(self.level)
+        if target_rank is None:
+            return {self.level}, 0, same_count, same_count
+        max_steps = max(abs(rank - target_rank) for rank in self.level_ranks.values())
+        window = {self.level}
+        count = same_count
+        steps = 0
+        for k in range(1, max_steps + 1):
+            window = {
+                name for name, rank in self.level_ranks.items()
+                if abs(rank - target_rank) <= k
+            }
+            count = sum(1 for s in self.eligible if s.get("attribute_level") in window)
+            steps = k
+            if count >= self.min_samples:
+                break
+        return window, steps, same_count, count
 
     def _build_eligible(self, samples: list[dict]) -> list[dict]:
         out = []
@@ -126,12 +168,21 @@ class _Context:
         return value
 
 
-def _bucket_samples(ctx: _Context, layer: int) -> list[tuple[str, str, list[dict]]]:
-    """返回 [(match_weight_key, fallback_level, samples)]，五级互不重复。"""
+def _bucket_samples(
+    ctx: _Context,
+    layer: int,
+    level_window: set[str] | None = None,
+) -> list[tuple[str, str, list[dict]]]:
+    """返回 [(match_weight_key, fallback_level, samples)]，五级互不重复。
+
+    level_window 非空时，只保留等级落在窗口内的候选样本；放宽由 rank 距离决定。
+    """
     b1, b2, b3, b4 = [], [], [], []
     used_rounds: set[int] = set()
     for s in ctx.eligible:
         if int(s["layer"]) != layer:
+            continue
+        if level_window is not None and s.get("attribute_level") not in level_window:
             continue
         rid = int(s["round_id"])
         same_season = int(s["season_id"]) == ctx.target_season_id
@@ -151,7 +202,9 @@ def _bucket_samples(ctx: _Context, layer: int) -> list[tuple[str, str, list[dict
             used_rounds.add(rid)
     b5 = [
         s for s in ctx.eligible
-        if int(s["layer"]) == layer and int(s["round_id"]) not in used_rounds
+        if int(s["layer"]) == layer
+        and int(s["round_id"]) not in used_rounds
+        and (level_window is None or s.get("attribute_level") in level_window)
     ]
     buckets = [b1, b2, b3, b4, b5]
     return [
@@ -245,6 +298,7 @@ def estimate_layers(
     infos: dict[int, dict],
     layers: list[int],
     first_n_excluded: int = FIRST_N_ROUNDS_EXCLUDED,
+    tier_config: dict | None = None,
 ) -> dict[int, dict]:
     ctx = _Context(
         target_id=target_id,
@@ -257,6 +311,7 @@ def estimate_layers(
         infos=infos,
         samples=samples_pool,
         first_n_excluded=first_n_excluded,
+        tier_config=tier_config,
     )
 
     results: dict[int, dict] = {}
@@ -264,7 +319,11 @@ def estimate_layers(
         selected: list[tuple[dict, float]] = []
         fallback_level = None
         matched_bucket = None
-        for match_key, tag, bucket in _bucket_samples(ctx, layer):
+        level_window = ctx.level_window
+        relax_steps = ctx.level_relax_steps
+        same_level_count = ctx.same_level_sample_count
+        level_count = ctx.level_sample_count
+        for match_key, tag, bucket in _bucket_samples(ctx, layer, level_window):
             mw = MATCH_WEIGHT[match_key]
             selected.extend((s, ctx.weight(s, mw)) for s in bucket)
             if not selected:
@@ -370,6 +429,12 @@ def estimate_layers(
             "matched_round_ids": round_ids,
             "fallback_level": fallback_level,
             "matched_bucket": matched_bucket,
+            "level_used": sorted({
+                s.get("attribute_level") for s, _ in selected if s.get("attribute_level")
+            }),
+            "level_relax_steps": relax_steps,
+            "same_level_sample_count": same_level_count,
+            "level_sample_count": level_count,
             "prior_kind": prior_kind,
             "cross_layer": cross_layer,
             "pure_prior": pure_prior,

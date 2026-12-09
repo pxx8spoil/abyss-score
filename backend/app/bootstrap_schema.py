@@ -34,6 +34,14 @@ _NEW_COLUMNS = {
         ("lock_end_minute", "INT NOT NULL DEFAULT 0"),
         ("llm_enabled", "TINYINT(1) NOT NULL DEFAULT 0"),
     ],
+    "attribute_tier_config": [
+        ("fold_top2_enabled", "TINYINT(1) NULL DEFAULT 0"),
+        ("level_scheme", "VARCHAR(16) NULL DEFAULT 'legacy'"),
+        ("top1_score", "INT NULL DEFAULT 3"),
+        ("top2_score", "INT NULL DEFAULT 1"),
+        ("tier_rules", "JSON NULL"),
+        ("min_samples_per_tier", "INT NULL DEFAULT 8"),
+    ],
     "talisman_forecast": [
         ("week_key", "VARCHAR(32) NULL"),
         ("attribute_raw", "VARCHAR(255) NULL"),

@@ -4,7 +4,7 @@
       <div class="head">
         <div>
           <h2>属性配置</h2>
-          <div class="sub">top1/top2 名单、别名写法、后缀归一与折算阈值；保存后下次推断立即生效。</div>
+          <div class="sub">top1/top2 名单、别名写法、后缀归一、分值分档与同等级放宽；保存后下次推断立即生效。</div>
         </div>
         <div class="actions">
           <el-button :loading="loading" @click="load">重新加载</el-button>
@@ -20,7 +20,7 @@
         class="block"
         title="属性解析顺序"
       >
-        <div>先按后缀规则去掉「强化 / ·强化 / 强化版」等写法，再查别名得到规范属性；满足阈值的 top2 会折算为 top1。</div>
+        <div>先按后缀规则去掉「强化 / ·强化 / 强化版」等写法，再查别名得到规范属性；分值制下按 top1=3 分、top2=1 分求和落档。</div>
         <div class="tip">规范名是参与匹配的标准写法，别名是历史数据里出现过的其它写法；任一别名命中即归到该规范名。</div>
       </el-alert>
 
@@ -96,17 +96,71 @@
         </el-form-item>
       </el-form>
 
-      <h3>折算阈值</h3>
+      <h3>等级方案</h3>
       <el-form label-width="160px" class="form">
+        <el-form-item label="等级方案">
+          <el-select v-model="form.level_scheme" style="width: 260px">
+            <el-option label="legacy：top1 / top2 / other" value="legacy" />
+            <el-option label="multi_tier：分值制 top0 ~ top5" value="multi_tier" />
+          </el-select>
+          <div class="tip">分值制按 top1 / top2 数量加权求和，任意组件组合都能落档；游戏最多 3 个属性，分值上限 7。</div>
+        </el-form-item>
         <el-form-item label="top2 折算 top1">
-          <el-select v-model="form.threshold" style="width: 220px">
+          <el-switch v-model="form.fold_top2_enabled" active-text="启用" inactive-text="关闭" />
+          <el-select v-model="form.threshold" style="width: 220px; margin-left: 12px" :disabled="!form.fold_top2_enabled">
             <el-option label="3 个及以上 top2 → top1" :value="3" />
             <el-option label="2 个及以上 top2 → top1" :value="2" />
             <el-option label="1 个 top2 → top1" :value="1" />
           </el-select>
-          <div class="tip">默认 3 个；该阈值与「规则配置」里的 top2 开关保持同步。</div>
+          <div class="tip">旧规则仅对 legacy 方案生效，默认关闭；分值制已把「3 个 top2」表达为 top3，不需要折算。</div>
+        </el-form-item>
+        <el-form-item label="分值权重">
+          <span class="tip">1 个 top1 =</span>
+          <el-input-number v-model="form.top1_score" :min="1" :max="10" size="small" style="margin: 0 6px" />
+          <span class="tip">分；1 个 top2 =</span>
+          <el-input-number v-model="form.top2_score" :min="1" :max="10" size="small" style="margin: 0 6px" />
+          <span class="tip">分；其它属性 0 分。</span>
+        </el-form-item>
+        <el-form-item label="同等级最小样本数">
+          <el-input-number v-model="form.min_samples_per_tier" :min="1" :max="100" />
+          <div class="tip">同等级样本不足时按 rank 逐档放宽，并把放宽档数写入推断结果与警告。</div>
         </el-form-item>
       </el-form>
+
+      <h3>分档规则（按分值区间）</h3>
+      <el-table :data="form.tier_rules" border size="small" class="tier-table">
+        <el-table-column label="等级名称" width="150">
+          <template #default="{ row }">
+            <el-input v-model="row.name" size="small" />
+          </template>
+        </el-table-column>
+        <el-table-column label="rank" width="110">
+          <template #default="{ row }">
+            <el-input-number v-model="row.rank" :min="0" :max="99" size="small" controls-position="right" />
+          </template>
+        </el-table-column>
+        <el-table-column label="分值下限" width="130">
+          <template #default="{ row }">
+            <el-input-number v-model="row.score_min" :min="0" :max="99" size="small" controls-position="right" />
+          </template>
+        </el-table-column>
+        <el-table-column label="分值上限" width="130">
+          <template #default="{ row }">
+            <el-input-number v-model="row.score_max" :min="0" :max="999" size="small" controls-position="right" />
+          </template>
+        </el-table-column>
+        <el-table-column label="兜底档" width="90" align="center">
+          <template #default="{ row }">
+            <el-switch v-model="row.fallback" size="small" />
+          </template>
+        </el-table-column>
+        <el-table-column label="说明" min-width="220">
+          <template #default="{ row }">{{ ruleHint(row) }}</template>
+        </el-table-column>
+      </el-table>
+      <div class="tip" style="margin-top: 6px">
+        默认分档：top0 ≥6 分（2 top1，或 2 top1 + 1 top2）；top1=5；top2=4；top3=3；top4=2；top5=1；other=0。
+      </div>
 
       <h3>试算</h3>
       <el-card shadow="never" class="trial">
@@ -125,14 +179,21 @@
           <div>
             <span class="tip">等级：</span>
             <el-tag :type="levelType(trialResult.level)" size="small">{{ trialResult.level }}</el-tag>
+            <span class="tip">分值：</span>{{ trialResult.score ?? '—' }} 分
             <span v-if="trialResult.note" class="fold-note">{{ trialResult.note }}</span>
           </div>
           <div v-if="trialResult.components?.length">
             <span class="tip">拆分：</span>
             <el-tag v-for="c in trialResult.components" :key="c" size="small" effect="plain" class="chip">{{ c }}</el-tag>
           </div>
+          <div v-if="trialResult.overflow" class="unrecognized">
+            超出上限：{{ trialResult.overflow_message }}
+          </div>
           <div v-if="trialResult.unrecognized?.length" class="unrecognized">
             无法识别：{{ trialResult.unrecognized.join('、') }}
+          </div>
+          <div v-if="trialResult.will_relax" class="fold-note">
+            同等级样本 {{ trialResult.same_level_sample_count }} 条，少于 {{ trialResult.min_samples_per_tier }} 条，推断时会按 rank 放宽。
           </div>
         </div>
       </el-card>
@@ -176,7 +237,13 @@ const form = reactive({
   top1: [],
   top2: [],
   suffix_rules: '',
+  fold_top2_enabled: false,
   threshold: 3,
+  level_scheme: 'legacy',
+  top1_score: 3,
+  top2_score: 1,
+  min_samples_per_tier: 8,
+  tier_rules: [],
 })
 
 const LABELS = {
@@ -184,7 +251,13 @@ const LABELS = {
   top2_names: 'top2 名单',
   aliases: '别名',
   suffix_rules: '后缀规则',
+  fold_top2_enabled: 'top2 折算开关',
   top2_to_top1_threshold: '折算阈值',
+  level_scheme: '等级方案',
+  top1_score: 'top1 分值',
+  top2_score: 'top2 分值',
+  tier_rules: '分档规则',
+  min_samples_per_tier: '同等级最小样本数',
 }
 
 function splitList(value) {
@@ -207,7 +280,19 @@ function applyConfig(config) {
     aliasInput: '',
   }))
   form.suffix_rules = (config.suffix_rules || []).join(', ')
+  form.fold_top2_enabled = !!config.fold_top2_enabled
   form.threshold = Number(config.top2_to_top1_threshold || 3)
+  form.level_scheme = config.level_scheme || 'legacy'
+  form.top1_score = Number(config.top1_score || 3)
+  form.top2_score = Number(config.top2_score || 1)
+  form.min_samples_per_tier = Number(config.min_samples_per_tier || 8)
+  form.tier_rules = (config.tier_rules || []).map((rule, idx) => ({
+    name: rule.name || '',
+    rank: Number(rule.rank ?? idx),
+    score_min: Number(rule.score_min || 0),
+    score_max: Number(rule.score_max ?? 999),
+    fallback: !!rule.fallback,
+  }))
 }
 
 function buildPayload() {
@@ -237,7 +322,19 @@ function buildPayload() {
     top2_names: form.top2.map((x) => x.name.trim()),
     aliases,
     suffix_rules: splitList(form.suffix_rules),
+    fold_top2_enabled: !!form.fold_top2_enabled,
     top2_to_top1_threshold: Number(form.threshold),
+    level_scheme: form.level_scheme,
+    top1_score: Number(form.top1_score),
+    top2_score: Number(form.top2_score),
+    min_samples_per_tier: Number(form.min_samples_per_tier),
+    tier_rules: form.tier_rules.map((rule) => ({
+      name: String(rule.name || '').trim(),
+      rank: Number(rule.rank),
+      score_min: Number(rule.score_min),
+      score_max: Number(rule.score_max),
+      fallback: !!rule.fallback,
+    })),
   }
 }
 
@@ -338,7 +435,20 @@ function onAliasPaste(event, item) {
 }
 
 function levelType(level) {
-  return { top1: 'success', top2: 'warning', other: 'info' }[level] || 'info'
+  return {
+    top0: 'danger',
+    top1: 'warning',
+    top2: 'success',
+    top3: 'info',
+    top4: 'info',
+    top5: 'info',
+    other: 'info',
+  }[level] || 'info'
+}
+
+function ruleHint(rule) {
+  if (rule.fallback) return '兜底：未命中其它区间时使用'
+  return `${rule.score_min} ~ ${rule.score_max} 分`
 }
 
 function formatTime(v) {
@@ -383,6 +493,7 @@ h3 { margin: 20px 0 10px; font-size: 15px; }
 .alias-new { width: 150px; }
 .alias-new :deep(.el-input__wrapper) { box-shadow: none; padding: 0; }
 .form { max-width: 760px; }
+.tier-table { max-width: 980px; }
 .trial { background: #fafafa; }
 .trial-body { display: flex; gap: 8px; flex-wrap: wrap; }
 .trial-result { margin-top: 12px; line-height: 1.9; font-size: 13px; }

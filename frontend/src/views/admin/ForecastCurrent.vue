@@ -21,14 +21,17 @@
           @input="schedulePreview"
         />
         <el-checkbox v-model="saveAttribute">同时更新本周属性</el-checkbox>
-        <el-button type="primary" :loading="running" :disabled="locked" @click="runForecast">推断</el-button>
+        <el-button type="primary" :loading="running" :disabled="locked || previewOverflow" @click="runForecast">推断</el-button>
         <span v-if="locked && lock" class="tip">锁定至 {{ formatTime(lock.unlock_at) }} 解锁</span>
       </div>
       <div v-if="preview" class="attr-preview">
         <template v-if="preview.recognized">
-          <el-tag size="small" :type="preview.level === 'top1' ? 'danger' : 'success'">{{ preview.canonical }}</el-tag>
-          <span class="tip">等级 {{ preview.level_label || preview.level }}</span>
+          <el-tag size="small" :type="preview.level === 'top0' || preview.level === 'top1' ? 'danger' : 'success'">{{ preview.canonical }}</el-tag>
+          <span class="tip">等级 {{ preview.level_label || preview.level }} · 分值 {{ preview.score ?? '—' }}</span>
           <span v-if="preview.folded" class="tip">· 已触发折算：{{ preview.note }}</span>
+          <span v-if="!preview.overflow && preview.will_relax" class="tip">
+            · 同等级样本 {{ preview.same_level_sample_count }} 条，推断时会放宽
+          </span>
           <span v-if="(preview.unrecognized || []).length" class="warn-text">
             · 未识别：{{ preview.unrecognized.join('、') }}（按 other 处理）
           </span>
@@ -36,6 +39,7 @@
         <span v-else class="warn-text">
           无法识别，将按 other 处理<span v-if="(preview.unrecognized || []).length">；未识别：{{ preview.unrecognized.join('、') }}</span>
         </span>
+        <span v-if="preview.overflow" class="warn-text">{{ preview.overflow_message }}，无法提交</span>
       </div>
 
       <el-alert
@@ -151,6 +155,13 @@
               <el-tag :type="confidenceType(row.confidence)" size="small">{{ confidenceLabel(row.confidence) }}</el-tag>
             </template>
           </el-table-column>
+          <el-table-column label="样本来源" width="160">
+            <template #default="{ row }">
+              <div>{{ (row.level_used || []).join('、') || '—' }}</div>
+              <div class="tip">样本 {{ row.sample_count ?? 0 }} 条<span v-if="row.same_level_sample_count !== undefined"> / 同级 {{ row.same_level_sample_count }}</span></div>
+              <div v-if="row.level_relax_steps" class="warn-text">放宽 {{ row.level_relax_steps }} 档</div>
+            </template>
+          </el-table-column>
           <el-table-column label="备注" min-width="220" prop="reason" show-overflow-tooltip />
         </el-table>
         <div v-if="!summaryRows.length" class="empty-tip">当前没有可纳入本周方案的可达层。</div>
@@ -197,6 +208,7 @@ const round = computed(() => data.value?.round || null)
 const forecast = computed(() => data.value?.forecast || null)
 const warnings = computed(() => forecast.value?.warnings || [])
 const forecastUnrecognized = computed(() => forecast.value?.attribute_unrecognized || [])
+const previewOverflow = computed(() => !!preview.value?.overflow)
 const savedAttribute = computed(() => round.value?.element || '')
 const attributeDirty = computed(() => attributeInput.value.trim() !== savedAttribute.value.trim())
 
@@ -323,6 +335,10 @@ async function runForecast() {
   const raw = attributeInput.value.trim()
   if (!raw) {
     ElMessage.warning('请输入本周属性，例如：雷+水+风')
+    return
+  }
+  if (previewOverflow.value) {
+    ElMessage.error(preview.value.overflow_message || '属性数量超出上限 3 个')
     return
   }
   running.value = true

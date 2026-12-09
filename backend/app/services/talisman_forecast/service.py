@@ -166,6 +166,7 @@ def compute_forecast(
     settings_override: dict | None = None,
     trigger: str = "auto",
     created_by: str | None = None,
+    tier_config_override: dict | None = None,
 ) -> dict:
     cfg = settings_override or forecast_settings_service.get_settings(db)
     high_cost_mode = (
@@ -200,7 +201,7 @@ def compute_forecast(
         db.refresh(rnd)
 
     raw_attribute = attribute or rnd.element or rnd.attribute_canonical
-    tier_config = attribute_config_service.get_config(db)
+    tier_config = tier_config_override or attribute_config_service.get_config(db)
     attr_info = attributes.normalize_attribute(raw_attribute, cfg, tier=tier_config)
     canonical = attr_info["canonical"]
     level = attr_info["level"]
@@ -244,6 +245,7 @@ def compute_forecast(
         infos=infos_for_estimate,
         layers=forecast_layers,
         first_n_excluded=first_n_excluded,
+        tier_config=tier_config,
     )
 
     warnings: list[str] = []
@@ -255,6 +257,21 @@ def compute_forecast(
         warnings.append(f"属性「{raw_attribute or '空'}」无法识别，已按 other 处理，置信度强制 low")
     if attr_info.get("note"):
         warnings.append(f"属性归一：{attr_info['note']}（{canonical}）")
+    relaxed_layers = [
+        est for est in estimates.values()
+        if int(est.get("level_relax_steps") or 0) > 0
+    ]
+    if relaxed_layers:
+        steps = sorted({int(est.get("level_relax_steps") or 0) for est in relaxed_layers})
+        used_levels = sorted({
+            level for est in relaxed_layers for level in (est.get("level_used") or [])
+        })
+        same_count = min(int(est.get("same_level_sample_count") or 0) for est in relaxed_layers)
+        warnings.append(
+            f"同等级（{level}）样本仅 {same_count} 条，已放宽 "
+            f"{'、'.join(str(x) for x in steps)} 档匹配"
+            f"（实际使用等级：{'、'.join(used_levels) or '—'}）"
+        )
 
     has_any_sample = any(e.get("sample_count", 0) > 0 for e in estimates.values())
     if not has_any_sample:
@@ -379,6 +396,10 @@ def compute_forecast(
             "d1_high": round(float(est.get("d1_high") or 0), 2),
             "d1_ratio": round(float(est.get("d1_ratio") or 0), 4),
             "can_clear_once": bool(est.get("boss_hp")) and float(est.get("d1_mid") or 0) >= float(est.get("boss_hp") or 0),
+            "level_used": est.get("level_used") or [],
+            "level_relax_steps": int(est.get("level_relax_steps") or 0),
+            "level_sample_count": int(est.get("level_sample_count") or 0),
+            "same_level_sample_count": int(est.get("same_level_sample_count") or 0),
             "options": [
                 {
                     **o,
@@ -458,6 +479,9 @@ def compute_forecast(
         "attribute_raw": raw_attribute,
         "attribute_norm": canonical,
         "attribute_level": level,
+        "attribute_score": attr_info.get("score"),
+        "attribute_overflow": bool(attr_info.get("overflow")),
+        "level_scheme": attributes.level_scheme(tier_config),
         "attribute_note": attr_info.get("note"),
         "attribute_unrecognized": attr_info.get("unrecognized") or [],
         "attribute_recognized": attribute_recognized,
@@ -484,6 +508,17 @@ def compute_forecast(
         "warnings": warnings,
         "rule_version": RULE_VERSION,
         "high_cost_mode": high_cost_mode,
+        "level_relaxation": {
+            "steps": max((int(e.get("level_relax_steps") or 0) for e in estimates.values()), default=0),
+            "same_level_sample_count": (
+                min(int(e.get("same_level_sample_count") or 0)
+                    for e in estimates.values() if int(e.get("level_relax_steps") or 0) > 0)
+                if relaxed_layers else None
+            ),
+            "level_used": sorted({
+                lv for e in estimates.values() for lv in (e.get("level_used") or [])
+            }),
+        },
         "settings": dict(cfg),
         "budget": {
             "participants": int(participants),
@@ -870,6 +905,11 @@ def run_forecast(
         attribute = str(attribute_raw).strip()
         if not attribute:
             raise ValueError("请输入本周属性，例如：雷+水+风")
+        info = attributes.normalize_attribute(
+            attribute, cfg, tier=attribute_config_service.get_config(db)
+        )
+        if info.get("overflow"):
+            raise ValueError(info.get("overflow_message") or "属性数量超出上限 3 个")
     result = compute_forecast(
         db,
         rnd.id,
@@ -897,6 +937,7 @@ def run_forecast(
         "lock": lock,
         "forecast": result,
         "unrecognized": result.get("attribute_unrecognized") or [],
+        "attribute_overflow": result.get("attribute_overflow"),
         "attribute_saved": attribute_saved,
         "recomputed": False,
         "recomputed_note": None,

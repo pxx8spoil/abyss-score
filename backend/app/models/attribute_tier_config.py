@@ -5,7 +5,7 @@
 """
 from datetime import datetime
 
-from sqlalchemy import DateTime, Integer, JSON, String, func
+from sqlalchemy import Boolean, DateTime, Integer, JSON, String, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database import Base
@@ -21,7 +21,16 @@ class AttributeTierConfig(Base):
     aliases: Mapped[dict] = mapped_column(JSON, nullable=False)
     # ["强化", "·强化", "强化版"]
     suffix_rules: Mapped[list] = mapped_column(JSON, nullable=False)
+    # 旧规则开关：top2 折算 top1；保留但默认关闭
+    fold_top2_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     top2_to_top1_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    # 等级方案：legacy / multi_tier（分值制）
+    level_scheme: Mapped[str] = mapped_column(String(16), nullable=False, default="legacy")
+    top1_score: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    top2_score: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # [{"name": "top0", "rank": 0, "score_min": 6, "score_max": 999}, ...]
+    tier_rules: Mapped[list] = mapped_column(JSON, nullable=False)
+    min_samples_per_tier: Mapped[int] = mapped_column(Integer, nullable=False, default=8)
 
     updated_by: Mapped[str | None] = mapped_column(String(64), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), onupdate=func.now())

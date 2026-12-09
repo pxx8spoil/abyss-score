@@ -34,7 +34,16 @@ DEFAULT_CONFIG = {
     "top2_names": ["雷系", "风系", "水系", "火系", "武器", "同舟共济"],
     "aliases": _default_aliases(),
     "suffix_rules": list(attributes.DEFAULT_SUFFIX_RULES),
+    # 旧规则开关：top2 折算 top1；保留但默认关闭
+    "fold_top2_enabled": False,
     "top2_to_top1_threshold": attributes.DEFAULT_THRESHOLD,
+    # 等级方案：legacy = 旧 top1/top2/other；multi_tier = 分值制 top0~top5/other
+    "level_scheme": "legacy",
+    # 分值权重与分档区间；游戏最多 3 个属性，分值上限 7
+    "top1_score": attributes.DEFAULT_TOP1_SCORE,
+    "top2_score": attributes.DEFAULT_TOP2_SCORE,
+    "tier_rules": copy.deepcopy(attributes.DEFAULT_TIER_RULES),
+    "min_samples_per_tier": attributes.DEFAULT_MIN_SAMPLES_PER_TIER,
 }
 
 EDITABLE_KEYS = tuple(DEFAULT_CONFIG.keys())
@@ -107,13 +116,90 @@ def _validate(payload: dict) -> dict:
     if threshold not in (1, 2, 3):
         raise ValueError("折算阈值只能是 1、2 或 3")
 
+    scheme = str(payload.get("level_scheme") or "legacy").strip()
+    if scheme not in attributes.LEVEL_SCHEMES:
+        raise ValueError(f"level_scheme 只能是 {'/'.join(attributes.LEVEL_SCHEMES)}")
+
+    try:
+        min_samples = int(payload.get("min_samples_per_tier", attributes.DEFAULT_MIN_SAMPLES_PER_TIER))
+    except (TypeError, ValueError):
+        raise ValueError("同等级最小样本数必须是整数")
+    if not 1 <= min_samples <= 100:
+        raise ValueError("同等级最小样本数只能是 1~100")
+
+    try:
+        top1_score = int(payload.get("top1_score", attributes.DEFAULT_TOP1_SCORE))
+        top2_score = int(payload.get("top2_score", attributes.DEFAULT_TOP2_SCORE))
+    except (TypeError, ValueError):
+        raise ValueError("分值权重必须是整数")
+    if not 1 <= top1_score <= 10 or not 1 <= top2_score <= 10:
+        raise ValueError("分值权重只能是 1~10")
+
     return {
         "top1_names": top1,
         "top2_names": top2,
         "aliases": aliases,
         "suffix_rules": suffixes,
+        "fold_top2_enabled": bool(payload.get("fold_top2_enabled")),
         "top2_to_top1_threshold": threshold,
+        "level_scheme": scheme,
+        "top1_score": top1_score,
+        "top2_score": top2_score,
+        "tier_rules": _validate_tier_rules(payload.get("tier_rules")),
+        "min_samples_per_tier": min_samples,
     }
+
+
+def _validate_tier_rules(value) -> list[dict]:
+    """校验分档规则：名称唯一、rank 唯一、分值区间合法，至少一条非 fallback。
+
+    分值制按组件加权求和，不穷举组合；游戏最多 3 个属性，默认分值上限 7。
+    """
+    if value is None:
+        return copy.deepcopy(attributes.DEFAULT_TIER_RULES)
+    if not isinstance(value, list) or not value:
+        raise ValueError("tier_rules 必须是非空数组")
+    rules: list[dict] = []
+    names: set[str] = set()
+    ranks: set[int] = set()
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise ValueError(f"tier_rules 第 {idx + 1} 条必须是对象")
+        name = str(item.get("name") or "").strip()
+        if not name:
+            raise ValueError(f"tier_rules 第 {idx + 1} 条缺少名称")
+        if name in names:
+            raise ValueError(f"tier_rules 名称重复：{name}")
+        names.add(name)
+        try:
+            rank = int(item.get("rank", idx))
+            score_min = int(item.get("score_min", 0))
+            score_max = int(item.get("score_max", 999))
+        except (TypeError, ValueError):
+            raise ValueError(f"tier_rules「{name}」的 rank / 分值区间必须是整数")
+        if rank in ranks:
+            raise ValueError(f"tier_rules rank 重复：{rank}")
+        ranks.add(rank)
+        if score_min > score_max:
+            raise ValueError(f"tier_rules「{name}」的分值区间下限不能大于上限")
+        rules.append({
+            "name": name,
+            "rank": rank,
+            "score_min": score_min,
+            "score_max": score_max,
+            "fallback": bool(item.get("fallback")),
+        })
+    if not any(not r["fallback"] for r in rules):
+        raise ValueError("tier_rules 至少需要一条非兜底规则")
+    if not any(r["fallback"] for r in rules):
+        rules.append({
+            "name": "other",
+            "rank": max(ranks) + 1,
+            "score_min": 0,
+            "score_max": 0,
+            "fallback": True,
+        })
+    return rules
 
 
 def _row_dict(row: AttributeTierConfig) -> dict:
@@ -135,10 +221,24 @@ def _initial_threshold(db: Session) -> int:
     return top2_to_top1_threshold(flags) or attributes.DEFAULT_THRESHOLD
 
 
+def _ensure_new_fields(db: Session, row: AttributeTierConfig) -> AttributeTierConfig:
+    """老库补列后为 NULL 的新配置项写入默认值，不改已有值。"""
+    changed = False
+    for key in ("level_scheme", "tier_rules", "min_samples_per_tier",
+                "top1_score", "top2_score", "fold_top2_enabled"):
+        if getattr(row, key, None) is None:
+            setattr(row, key, copy.deepcopy(DEFAULT_CONFIG[key]))
+            changed = True
+    if changed:
+        db.commit()
+        db.refresh(row)
+    return row
+
+
 def ensure_defaults(db: Session) -> AttributeTierConfig:
     row = db.get(AttributeTierConfig, 1)
     if row is not None:
-        return row
+        return _ensure_new_fields(db, row)
     try:
         row = AttributeTierConfig(
             id=1,
@@ -197,6 +297,7 @@ def update_config(db: Session, payload: dict, changed_by: str = "admin") -> dict
     row = ensure_defaults(db)
     before = {key: getattr(row, key) for key in EDITABLE_KEYS}
     merged = {**copy.deepcopy(before), **payload}
+    merged.setdefault("fold_top2_enabled", False)
     normalized = _validate(merged)
 
     changes = {

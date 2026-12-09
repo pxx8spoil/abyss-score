@@ -780,11 +780,36 @@ def preview_attribute_config(payload: dict, db: Session = Depends(get_db)):
     except ValueError as e:
         raise HTTPException(400, str(e))
     info = attributes.normalize_attribute(raw, tier=tier)
+    level_counts = _level_sample_counts(db, tier)
+    min_samples = int(tier.get("min_samples_per_tier") or 0)
+    same_count = level_counts.get(info["level"], 0)
     return {
         **info,
         "folded": bool(info.get("note")),
-        "level_label": {"top1": "top1", "top2": "top2", "other": "无法识别"}.get(info["level"], info["level"]),
+        "level_label": {"other": "无法识别（other）"}.get(info["level"], info["level"]),
+        "level_counts": level_counts,
+        "min_samples_per_tier": min_samples,
+        "will_relax": bool(
+            attributes.level_scheme(tier) == "multi_tier"
+            and info["level"] != "other"
+            and min_samples > 0
+            and same_count < min_samples
+        ),
+        "same_level_sample_count": same_count,
     }
+
+
+def _level_sample_counts(db: Session, tier: dict) -> dict:
+    """按当前配置重算全库样本等级，用于试算页提示“是否会放宽”。"""
+    from collections import Counter
+    from app.services.talisman_forecast import attributes as attr_module
+    from app.services.talisman_forecast.d1_reverse import reverse_all_samples
+
+    counter: Counter = Counter()
+    for sample in reverse_all_samples(db)["samples"]:
+        info = attr_module.split_attribute(sample.get("attribute_canonical"), tier=tier)
+        counter[info["level"]] += 1
+    return dict(counter)
 
 
 # ===== 小队管理导出 CSV =====
