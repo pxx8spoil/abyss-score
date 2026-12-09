@@ -33,6 +33,7 @@ export const useIdentityStore = defineStore('identity', {
       this.squadNo = -1
       localStorage.removeItem('abyss_role')
       localStorage.removeItem('abyss_squad_no')
+      localStorage.removeItem('abyss_admin_token')
     },
   },
 })

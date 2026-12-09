@@ -25,6 +25,9 @@ const routes = [
       { path: 'full', name: 'admin_full', component: () => import('../views/admin/FullResults.vue') },
       { path: 'table', name: 'admin_table', component: () => import('../views/admin/AbyssTable.vue') },
       { path: 'bottom15', name: 'admin_bottom15', component: () => import('../views/admin/Bottom15.vue') },
+      { path: 'forecast', name: 'admin_forecast', component: () => import('../views/admin/ForecastCurrent.vue') },
+      { path: 'forecast/layers', name: 'admin_forecast_layers', component: () => import('../views/admin/ForecastLayers.vue') },
+      { path: 'forecast/settings', name: 'admin_forecast_settings', component: () => import('../views/admin/ForecastSettings.vue') },
     ],
   },
 ]
@@ -42,6 +45,10 @@ router.beforeEach((to) => {
       return { path: '/admin/select' }
     }
     if (to.path === '/admin/loss-stats' && role !== 'admin') {
+      return { path: '/admin/loss' }
+    }
+    // 符数推断仅管理员可用
+    if (to.path.startsWith('/admin/forecast') && role !== 'admin') {
       return { path: '/admin/loss' }
     }
   }

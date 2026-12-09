@@ -1,13 +1,38 @@
 import axios from 'axios'
 
+const TOKEN_KEY = 'abyss_admin_token'
+
+export const getAdminToken = () => localStorage.getItem(TOKEN_KEY)
+export const setAdminToken = (token) => {
+  if (token) localStorage.setItem(TOKEN_KEY, token)
+  else localStorage.removeItem(TOKEN_KEY)
+}
+
 const http = axios.create({
   baseURL: '/api',
   timeout: 60000,
 })
 
+// 管理端请求自动带 token；队员端接口不需要
+http.interceptors.request.use((config) => {
+  const token = localStorage.getItem(TOKEN_KEY)
+  if (token && (config.url || '').startsWith('/admin/')) {
+    config.headers.Authorization = `Bearer ${token}`
+  }
+  return config
+})
+
 http.interceptors.response.use(
   (r) => r.data,
   (err) => {
+    const url = err.config?.url || ''
+    const isLogin = /\/admin\/(login|verify-password)/.test(url)
+    if (err.response?.status === 401 && !isLogin) {
+      localStorage.removeItem(TOKEN_KEY)
+      if (window.location.pathname !== '/admin/select') {
+        window.location.assign('/admin/select')
+      }
+    }
     const msg = err.response?.data?.detail || err.message
     return Promise.reject(new Error(typeof msg === 'string' ? msg : JSON.stringify(msg)))
   }
@@ -20,6 +45,7 @@ export const apiRounds = (seasonId) => http.get('/common/rounds', { params: { se
 
 // admin
 export const apiIdentityInfo = () => http.get('/admin/identity/info')
+export const apiAdminLogin = (password) => http.post('/admin/login', { password })
 export const apiVerifyPassword = (password) => http.post('/admin/verify-password', { password })
 export const apiCreateSeason = (payload) => http.post('/admin/seasons', payload)
 export const apiUpdateSeason = (id, payload) => http.put(`/admin/seasons/${id}`, payload)
@@ -61,7 +87,15 @@ export const apiFullResults = (roundId) => http.get('/admin/results/full', { par
 export const apiAdminAbyssTable = (roundId) => http.get('/admin/results/abyss-table', { params: { round_id: roundId } })
 export const apiBottom15 = (seasonId, minCount = 1) => http.get('/admin/results/bottom15', { params: { season_id: seasonId, min_count: minCount } })
 export const apiRecompute = (roundId) => http.post('/admin/results/recompute', null, { params: { round_id: roundId } })
-export const apiExportAbyssTableUrl = (roundId) => `/api/admin/export/abyss-table?round_id=${roundId}`
+
+// 下载类链接无法带 header，用 query token 兜底
+function withToken(url) {
+  const token = localStorage.getItem(TOKEN_KEY)
+  if (!token) return url
+  return `${url}${url.includes('?') ? '&' : '?'}token=${encodeURIComponent(token)}`
+}
+
+export const apiExportAbyssTableUrl = (roundId) => withToken(`/api/admin/export/abyss-table?round_id=${roundId}`)
 export const apiAdvanceRound = (seasonId, currentRoundId) => http.post('/admin/advance-round', { season_id: seasonId, current_round_id: currentRoundId })
 
 // 每周小队名单快照
@@ -69,11 +103,11 @@ export const apiSaveSquadRoster = (roundId) => http.post('/admin/squad-roster/sa
 export const apiSquadRosterStatus = (roundId) => http.get('/admin/squad-roster/status', { params: { round_id: roundId } })
 
 // 导出
-export const apiExportSquadsCsvUrl = () => `/api/admin/export/squads-csv`
-export const apiExportSquadImageUrl = (roundId) => `/api/admin/export/squad-table-image${roundId ? `?round_id=${roundId}` : ''}`
-export const apiExportTalismanLossCsvUrl = (roundId) => `/api/admin/export/talisman-loss-csv?round_id=${roundId}`
-export const apiExportLossStatsCsvUrl = (roundId) => `/api/admin/export/loss-stats-csv?round_id=${roundId}`
-export const apiExportLossStatsImageUrl = (roundId) => `/api/admin/export/loss-stats-image?round_id=${roundId}`
+export const apiExportSquadsCsvUrl = () => withToken(`/api/admin/export/squads-csv`)
+export const apiExportSquadImageUrl = (roundId) => withToken(`/api/admin/export/squad-table-image${roundId ? `?round_id=${roundId}` : ''}`)
+export const apiExportTalismanLossCsvUrl = (roundId) => withToken(`/api/admin/export/talisman-loss-csv?round_id=${roundId}`)
+export const apiExportLossStatsCsvUrl = (roundId) => withToken(`/api/admin/export/loss-stats-csv?round_id=${roundId}`)
+export const apiExportLossStatsImageUrl = (roundId) => withToken(`/api/admin/export/loss-stats-image?round_id=${roundId}`)
 
 // 丢符统计
 export const apiLossStatsMatrix = (roundId) => http.get('/admin/loss-stats/matrix', { params: { round_id: roundId } })
@@ -84,6 +118,14 @@ export const apiSaveLossStatsRoundInfo = (payload) => http.put('/admin/loss-stat
 export const apiLayerConfigs = (roundId) => http.get('/admin/layer-configs', { params: { round_id: roundId } })
 export const apiSaveLayerConfigs = (layers, roundIds) => http.put('/admin/layer-configs', { layers, round_ids: roundIds })
 export const apiRecomputeRound = (roundId) => http.post('/admin/results/recompute', null, { params: { round_id: roundId } })
+
+// 符数推断
+export const apiForecastCurrent = (roundId) => http.get('/admin/forecast/current', { params: { round_id: roundId } })
+export const apiForecastLayers = (roundId) => http.get('/admin/forecast/current/layers', { params: { round_id: roundId } })
+export const apiForecastRun = (roundId, createdBy) => http.post('/admin/forecast/run', null, { params: { round_id: roundId, created_by: createdBy } })
+export const apiForecastRecords = (params) => http.get('/admin/forecast/records', { params })
+export const apiForecastSettings = () => http.get('/admin/forecast/settings')
+export const apiUpdateForecastSettings = (payload) => http.put('/admin/forecast/settings', payload)
 
 // member
 export const apiPublicResults = (roundId) => http.get('/member/results/public', { params: { round_id: roundId } })

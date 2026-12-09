@@ -1,0 +1,289 @@
+<template>
+  <div>
+    <el-card v-loading="loading">
+      <div class="head">
+        <div>
+          <h2>本周推断</h2>
+          <div class="sub" v-if="round">
+            {{ round.season_code }} · {{ round.week_key }} · {{ round.round_date }}
+            <span v-if="lastRun"> · 上次运行：{{ lastRun }}</span>
+          </div>
+        </div>
+        <div class="actions">
+          <el-button type="primary" :loading="running" :disabled="locked" @click="rerun">重新推断</el-button>
+        </div>
+      </div>
+
+      <el-alert
+        v-if="locked"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="block"
+        :title="lockMessage"
+      >
+        <div>本周推断已锁定，查询不受影响；等待下一轮切换后即可重新推断。</div>
+        <div v-if="lock">截止时间：{{ formatTime(lock.lock_at) }}<span v-if="lock.next_round_at"> · 下一轮：{{ formatTime(lock.next_round_at) }}</span></div>
+      </el-alert>
+
+      <el-alert
+        v-if="missing.length"
+        type="warning"
+        :closable="false"
+        show-icon
+        title="数据不足，推断结果仅供参考"
+        class="block"
+      >
+        <ul class="missing">
+          <li v-for="m in missing" :key="m">{{ m }}</li>
+        </ul>
+      </el-alert>
+
+      <el-alert
+        v-for="w in warnings"
+        :key="w"
+        :title="w"
+        type="info"
+        :closable="false"
+        show-icon
+        class="warn"
+      />
+
+      <template v-if="forecast">
+        <el-descriptions title="属性解析" :column="4" border size="small" class="block">
+          <el-descriptions-item label="原文">{{ forecast.attribute_raw || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="规范属性">{{ forecast.attribute }}</el-descriptions-item>
+          <el-descriptions-item label="等级">
+            <el-tag size="small">{{ forecast.attribute_level }}</el-tag>
+          </el-descriptions-item>
+          <el-descriptions-item label="折算说明">{{ forecast.attribute_note || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="强度修正">
+            {{ pct(forecast.strength_delta) }}（{{ forecast.delta_source }}）
+          </el-descriptions-item>
+          <el-descriptions-item label="高消耗模式">{{ forecast.high_cost_mode || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="规则版本">{{ forecast.rule_version || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="推断记录">#{{ forecast.forecast_id }}</el-descriptions-item>
+        </el-descriptions>
+
+        <el-row :gutter="12" class="metrics">
+          <el-col v-for="m in metrics" :key="m.label" :xs="12" :sm="8" :md="6">
+            <div class="metric">
+              <div class="label">{{ m.label }}</div>
+              <div class="value">{{ m.value }}</div>
+              <div class="hint">{{ m.hint }}</div>
+            </div>
+          </el-col>
+        </el-row>
+
+        <h3>逐层方案摘要</h3>
+        <el-table :data="summaryRows" border size="small" max-height="420">
+          <el-table-column label="层号" prop="layer" width="70" align="center" />
+          <el-table-column label="Boss" min-width="150">
+            <template #default="{ row }">
+              <span>{{ row.boss_name || '—' }}</span>
+              <el-tag v-if="row.high_cost" type="warning" size="small" style="margin-left: 6px">高消耗</el-tag>
+              <el-tag v-if="row.unknown_boss" type="info" size="small" style="margin-left: 6px">未识别</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="推荐打法" width="110" align="center">
+            <template #default="{ row }">{{ row.recommended.attempts }} 次</template>
+          </el-table-column>
+          <el-table-column label="补符数" width="90" align="center">
+            <template #default="{ row }">{{ row.recommended.talismans }}</template>
+          </el-table-column>
+          <el-table-column label="耗时" width="90" align="center">
+            <template #default="{ row }">{{ row.recommended.time_minutes }} 分</template>
+          </el-table-column>
+          <el-table-column label="额外失败" width="90" align="center">
+            <template #default="{ row }">{{ row.recommended.failure_cost }} 次</template>
+          </el-table-column>
+          <el-table-column label="置信度" width="90" align="center">
+            <template #default="{ row }">
+              <el-tag :type="confidenceType(row.confidence)" size="small">{{ confidenceLabel(row.confidence) }}</el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="备注" min-width="220" prop="reason" show-overflow-tooltip />
+        </el-table>
+        <div v-if="!summaryRows.length" class="empty-tip">当前没有可纳入本周方案的可达层。</div>
+
+        <h3>参考样本轮次</h3>
+        <el-table :data="forecast.similar_rounds || []" border size="small" max-height="320">
+          <el-table-column label="轮次" width="110">
+            <template #default="{ row }">#{{ row.round_id }}</template>
+          </el-table-column>
+          <el-table-column label="周次" prop="week_key" width="120" />
+          <el-table-column label="赛季" prop="season_code" width="90" />
+          <el-table-column label="层号" prop="layer" width="70" align="center" />
+          <el-table-column label="D1(mid)" prop="d1_mid" width="120" />
+          <el-table-column label="权重" prop="weight" width="90" />
+          <el-table-column label="来源" prop="source" width="110" show-overflow-tooltip />
+        </el-table>
+        <div v-if="!(forecast.similar_rounds || []).length" class="empty-tip">没有命中参考样本轮次。</div>
+      </template>
+      <el-empty v-else-if="!loading" description="暂无推断结果" />
+    </el-card>
+  </div>
+</template>
+
+<script setup>
+import { ref, computed, watch } from 'vue'
+import { ElMessage } from 'element-plus'
+import { apiForecastCurrent, apiForecastRun } from '../../api'
+import { useSeasonStore } from '../../stores/season'
+import { useIdentityStore } from '../../stores/identity'
+
+const season = useSeasonStore()
+const identity = useIdentityStore()
+const loading = ref(false)
+const running = ref(false)
+const data = ref(null)
+
+const roundId = computed(() => season.currentRoundId)
+const round = computed(() => data.value?.round || null)
+const forecast = computed(() => data.value?.forecast || null)
+const warnings = computed(() => forecast.value?.warnings || [])
+
+const lastRun = computed(() => formatTime(forecast.value?.last_run_at))
+const locked = computed(() => !!data.value?.locked)
+const lock = computed(() => data.value?.lock || null)
+const lockMessage = computed(() => lock.value?.message || '本周已结束，等待真实数据比对')
+
+const summaryRows = computed(() =>
+  (forecast.value?.plan || []).filter((r) => r.recommended && r.reachable)
+)
+
+const missing = computed(() => {
+  const f = forecast.value
+  if (!f) return []
+  const rows = f.plan || []
+  const out = []
+  if (!f.attribute_recognized) out.push('本周属性为空或无法识别，已按 other 处理，置信度强制降级。')
+  if (!rows.some((r) => (r.sample_count || 0) > 0)) {
+    out.push('没有可用的历史反推样本：需要 round_layer_info.times>0，且轮次不在每赛季前 N 轮。')
+  }
+  if (!rows.some((r) => (r.boss_hp || 0) > 0 && (r.talisman_damage || 0) > 0)) {
+    out.push('缺少层配置（Boss 血量 / 符伤害），无法计算补符数。')
+  }
+  if (!f.budget || !f.budget.total_talismans) {
+    out.push('缺少有效的整周符预算配置，请到「规则配置」检查。')
+  }
+  return out
+})
+
+const metrics = computed(() => {
+  const f = forecast.value
+  if (!f) return []
+  const p = f.prediction || {}
+  const top = p.top_layer || {}
+  const tRange = p.total_talismans_range || []
+  const timeRange = p.total_time_range || []
+  const budget = f.budget || {}
+  return [
+    {
+      label: '预测最高层',
+      value: fmt(top.point),
+      hint: `区间 ${fmt(top.low)} ~ ${fmt(top.high)}`,
+    },
+    {
+      label: '总符数',
+      value: fmt(p.total_talismans),
+      hint: `区间 ${tRange.length ? `${tRange[0]} ~ ${tRange[1]}` : '—'} / 预算 ${fmt(budget.total_talismans)}`,
+    },
+    {
+      label: '总耗时',
+      value: `${fmt(p.total_time_minutes)} 分`,
+      hint: `区间 ${timeRange.length ? `${timeRange[0]} ~ ${timeRange[1]} 分` : '—'} / 上限 ${fmt(budget.max_total_minutes)} 分`,
+    },
+    {
+      label: '失败次数',
+      value: fmt(p.failures_used),
+      hint: `上限 ${fmt(budget.max_failures)} 次`,
+    },
+    {
+      label: '置信度',
+      value: confidenceLabel(p.confidence),
+      hint: `score ${fmt(p.confidence_score)}`,
+    },
+    {
+      label: 'n_eff',
+      value: fmt(p.n_eff),
+      hint: '有效样本量',
+    },
+    {
+      label: '样本轮次',
+      value: fmt(p.matched_rounds),
+      hint: `相似样本 ${(f.similar_rounds || []).length} 条`,
+    },
+    {
+      label: '可达层数',
+      value: fmt(summaryRows.value.length),
+      hint: `最高到第 ${fmt(top.point)} 层`,
+    },
+  ]
+})
+
+async function load() {
+  loading.value = true
+  try {
+    // roundId 未就绪时交给后端取当前赛季最近一轮
+    data.value = await apiForecastCurrent(roundId.value || undefined)
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loading.value = false
+  }
+}
+
+async function rerun() {
+  running.value = true
+  try {
+    data.value = await apiForecastRun(roundId.value || undefined, identity.label || 'admin')
+    ElMessage.success('已按当前规则重新推断')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    running.value = false
+  }
+}
+
+function fmt(v) {
+  if (v === null || v === undefined || v === '') return '—'
+  return v
+}
+
+function pct(v) {
+  if (v === null || v === undefined) return '—'
+  return `${(Number(v) * 100).toFixed(1)}%`
+}
+
+function formatTime(v) {
+  if (!v) return ''
+  return String(v).replace('T', ' ').slice(0, 19)
+}
+
+function confidenceLabel(v) {
+  return { high: '高', medium: '中', low: '低' }[v] || '—'
+}
+
+function confidenceType(v) {
+  return { high: 'success', medium: 'warning', low: 'info' }[v] || 'info'
+}
+
+watch(roundId, load, { immediate: true })
+</script>
+
+<style scoped>
+.head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.head h2 { margin: 0; }
+.sub { color: #909399; font-size: 13px; margin-top: 6px; }
+.block { margin: 12px 0; }
+.warn { margin-bottom: 8px; }
+.missing { margin: 4px 0 0; padding-left: 18px; }
+.metrics { margin-top: 4px; }
+.metric { background: #f5f7fa; border-radius: 6px; padding: 12px; margin-bottom: 12px; }
+.metric .label { color: #909399; font-size: 13px; }
+.metric .value { font-size: 22px; font-weight: 600; margin: 4px 0; }
+.metric .hint { color: #909399; font-size: 12px; }
+h3 { margin: 16px 0 8px; font-size: 15px; }
+.empty-tip { color: #909399; font-size: 13px; padding: 8px 0; }
+</style>

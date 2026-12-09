@@ -1,0 +1,241 @@
+<template>
+  <div>
+    <el-card v-loading="loading">
+      <div class="head">
+        <div>
+          <h2>规则配置</h2>
+          <div class="sub">
+            修改后保存即可用于下一次推断；已有历史推断记录不会变化。
+            <span v-if="settings.updated_at">最近更新：{{ formatTime(settings.updated_at) }}（{{ settings.updated_by || '—' }}）</span>
+          </div>
+        </div>
+        <div class="actions">
+          <el-button :loading="loading" @click="load">重新加载</el-button>
+          <el-button @click="fillDefaults">填入默认值</el-button>
+          <el-button type="primary" :loading="saving" @click="save">保存配置</el-button>
+        </div>
+      </div>
+
+      <h3>资源预算</h3>
+      <el-form label-width="180px" class="form">
+        <el-form-item v-for="f in groups.budget" :key="f.key">
+          <template #label>
+            <span>{{ f.label }}</span>
+          </template>
+          <div class="control">
+            <el-input-number v-model="form[f.key]" :min="f.min" :max="f.max" :step="f.step || 1" :precision="f.precision" />
+            <span class="tip">{{ f.tip }}（默认 {{ defaults[f.key] }}）</span>
+          </div>
+        </el-form-item>
+      </el-form>
+
+      <h3>时间模型</h3>
+      <el-form label-width="180px" class="form">
+        <el-form-item v-for="f in groups.time" :key="f.key">
+          <template #label>{{ f.label }}</template>
+          <div class="control">
+            <el-input-number v-model="form[f.key]" :min="f.min" :max="f.max" :step="f.step || 1" :precision="f.precision" />
+            <span class="tip">{{ f.tip }}（默认 {{ defaults[f.key] }}）</span>
+          </div>
+        </el-form-item>
+      </el-form>
+
+      <h3>推断口径</h3>
+      <el-form label-width="180px" class="form">
+        <el-form-item label="最高层上限">
+          <el-radio-group v-model="form.max_forecast_layer">
+            <el-radio v-for="l in maxLayerOptions" :key="l" :value="l">{{ l }}</el-radio>
+          </el-radio-group>
+          <span class="tip">本周最多规划到该层（默认 {{ defaults.max_forecast_layer }}）</span>
+        </el-form-item>
+        <el-form-item label="高消耗模式">
+          <el-select v-model="form.high_cost_mode" style="width: 220px">
+            <el-option label="prefer_talisman（优先补符保持 1 次）" value="prefer_talisman" />
+            <el-option label="prefer_attempts（优先改次数）" value="prefer_attempts" />
+          </el-select>
+          <span class="tip">高消耗层默认策略（默认 {{ defaults.high_cost_mode }}）</span>
+        </el-form-item>
+        <el-form-item label="每赛季排除前 N 轮">
+          <el-input-number v-model="form.exclude_first_n_rounds" :min="0" :max="50" />
+          <span class="tip">这些轮次不参与参考样本（默认 {{ defaults.exclude_first_n_rounds }}）</span>
+        </el-form-item>
+      </el-form>
+
+      <h3>属性 top2 折算 top1</h3>
+      <el-form label-width="180px" class="form">
+        <el-form-item label="3 个及以上 top2 折算 top1">
+          <el-switch v-model="form.top2_three_to_top1" />
+          <span class="tip">现有规则，默认开启</span>
+        </el-form-item>
+        <el-form-item label="2 个及以上 top2 折算 top1">
+          <el-switch v-model="form.top2_two_to_top1" />
+          <span class="tip">开启后 2 个 top2 即按 top1 处理（默认关闭）</span>
+        </el-form-item>
+        <el-form-item label="1 个 top2 折算 top1">
+          <el-switch v-model="form.top2_one_to_top1" />
+          <span class="tip">开启后任意 top2 即按 top1 处理（默认关闭）</span>
+        </el-form-item>
+      </el-form>
+
+      <h3>锁定期</h3>
+      <el-form label-width="180px" class="form">
+        <el-form-item label="启用锁定期">
+          <el-switch v-model="form.lock_enabled" />
+          <span class="tip">默认开启；关闭后任何时间都允许重跑推断</span>
+        </el-form-item>
+        <el-form-item label="锁定星期">
+          <el-select v-model="form.lock_weekday" style="width: 160px">
+            <el-option v-for="(w, i) in weekdays" :key="i" :label="w" :value="i" />
+          </el-select>
+          <span class="tip">默认周五（0=周一）</span>
+        </el-form-item>
+        <el-form-item label="锁定时间">
+          <el-input-number v-model="form.lock_hour" :min="0" :max="23" /> : 
+          <el-input-number v-model="form.lock_minute" :min="0" :max="59" />
+          <span class="tip">默认 21:00；之后到下一轮切换前禁止新建推断</span>
+        </el-form-item>
+      </el-form>
+
+      <h3>模型解释扩展（预留）</h3>
+      <el-form label-width="180px" class="form">
+        <el-form-item label="启用大模型解释">
+          <el-switch v-model="form.llm_enabled" />
+          <span class="tip">默认关闭；当前只有规则解释器，不会调用外部模型</span>
+        </el-form-item>
+      </el-form>
+
+      <h3>最近操作日志</h3>
+      <el-table :data="logs" border size="small" max-height="320">
+        <el-table-column label="时间" width="170">
+          <template #default="{ row }">{{ formatTime(row.changed_at) }}</template>
+        </el-table-column>
+        <el-table-column label="操作人" prop="changed_by" width="110" />
+        <el-table-column label="变更">
+          <template #default="{ row }">
+            <span v-for="(item, idx) in changeLines(row.changes)" :key="idx">
+              {{ item }}<br v-if="idx < changeLines(row.changes).length - 1" />
+            </span>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div v-if="!logs.length" class="empty-tip">暂无变更记录。</div>
+    </el-card>
+  </div>
+</template>
+
+<script setup>
+import { reactive, ref, onMounted } from 'vue'
+import { ElMessage } from 'element-plus'
+import { apiForecastSettings, apiUpdateForecastSettings } from '../../api'
+import { useIdentityStore } from '../../stores/identity'
+
+const identity = useIdentityStore()
+const loading = ref(false)
+const saving = ref(false)
+const settings = ref({})
+const defaults = ref({})
+const logs = ref([])
+const form = reactive({})
+
+const fields = {
+  budget: [
+    { key: 'weekly_talisman_budget', label: '整周符预算', min: 1, max: 100000, tip: '全周共享符数硬上限 N' },
+    { key: 'talismans_per_person', label: '每人每周符数上限', min: 1, max: 10, tip: '每人每周最多投放的符数' },
+    { key: 'max_failures', label: '失败次数上限', min: 0, max: 100, step: 0.5, precision: 1, tip: '1.5 次记 0.5 次失败，2 次记 1 次' },
+  ],
+  time: [
+    { key: 'max_total_minutes', label: '总时长上限（分钟）', min: 1, max: 1440, step: 1, precision: 1, tip: '整周总耗时硬约束' },
+    { key: 'low_layer_start', label: '低层区间起点', min: 1, max: 100, tip: '从该层开始计入低层固定耗时' },
+    { key: 'low_layer_minutes', label: '低层每层耗时（分钟）', min: 0, max: 60, step: 0.5, precision: 1, tip: '低层区间内每层耗时' },
+    { key: 'deep_layer_minutes', label: '深层单次耗时（分钟）', min: 0, max: 120, step: 0.5, precision: 1, tip: '56 层起 1 次方案的耗时' },
+    { key: 'multi_attempt_minutes', label: '1.5/2 次耗时（分钟）', min: 0, max: 240, step: 0.5, precision: 1, tip: '1.5 次与 2 次共用该耗时' },
+  ],
+}
+const groups = fields
+const maxLayerOptions = [74, 75]
+const weekdays = ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+
+const LABELS = {
+  weekly_talisman_budget: '整周符预算',
+  talismans_per_person: '每人每周符数上限',
+  max_failures: '失败次数上限',
+  max_total_minutes: '总时长上限',
+  low_layer_start: '低层区间起点',
+  low_layer_minutes: '低层每层耗时',
+  deep_layer_minutes: '深层单次耗时',
+  multi_attempt_minutes: '1.5/2 次耗时',
+  max_forecast_layer: '最高层上限',
+  high_cost_mode: '高消耗模式',
+  exclude_first_n_rounds: '每赛季排除前 N 轮',
+  top2_three_to_top1: '3×top2 折算 top1',
+  top2_two_to_top1: '2×top2 折算 top1',
+  top2_one_to_top1: '1×top2 折算 top1',
+  lock_enabled: '启用锁定期',
+  lock_weekday: '锁定星期',
+  lock_hour: '锁定小时',
+  lock_minute: '锁定分钟',
+  llm_enabled: '启用大模型解释',
+}
+
+function applySettings(payload) {
+  settings.value = payload.settings || {}
+  defaults.value = payload.defaults || {}
+  logs.value = payload.logs || []
+  Object.keys(defaults.value).forEach((key) => {
+    form[key] = settings.value[key]
+  })
+}
+
+async function load() {
+  loading.value = true
+  try {
+    applySettings(await apiForecastSettings())
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    loading.value = false
+  }
+}
+
+function fillDefaults() {
+  Object.keys(defaults.value).forEach((key) => {
+    form[key] = defaults.value[key]
+  })
+  ElMessage.info('已填入默认值，点击保存后生效')
+}
+
+async function save() {
+  saving.value = true
+  try {
+    const payload = { ...form, updated_by: identity.label || 'admin' }
+    applySettings(await apiUpdateForecastSettings(payload))
+    ElMessage.success('配置已保存，下次推断生效')
+  } catch (e) {
+    ElMessage.error(e.message)
+  } finally {
+    saving.value = false
+  }
+}
+
+function changeLines(changes) {
+  return Object.entries(changes || {}).map(([key, v]) => `${LABELS[key] || key}: ${v.before} → ${v.after}`)
+}
+
+function formatTime(v) {
+  if (!v) return '—'
+  return String(v).replace('T', ' ').slice(0, 19)
+}
+
+onMounted(load)
+</script>
+
+<style scoped>
+.head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.head h2 { margin: 0; }
+.sub { color: #909399; font-size: 13px; margin-top: 6px; line-height: 1.7; }
+h3 { margin: 20px 0 10px; font-size: 15px; }
+.form { max-width: 760px; }
+.control { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.tip { color: #909399; font-size: 12px; }
+.empty-tip { color: #909399; font-size: 13px; padding: 8px 0; }
+</style>

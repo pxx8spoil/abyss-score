@@ -1,33 +1,24 @@
 <template>
   <el-container class="admin-shell">
-    <el-aside width="210px" class="side-desktop">
-      <div class="logo">深渊管理端</div>
-      <el-menu :default-active="$route.path" router background-color="#304156" text-color="#bfcbd9" active-text-color="#409eff">
-        <template v-if="identity.role">
-          <el-menu-item v-for="m in visibleMenus" :key="m.path" :index="m.path">
-            <el-icon><component :is="m.icon" /></el-icon><span>{{ m.label }}</span>
-          </el-menu-item>
-        </template>
-      </el-menu>
+    <el-aside :width="collapsed ? '64px' : '210px'" class="side-desktop">
+      <div class="logo" :class="{ mini: collapsed }">{{ collapsed ? '深渊' : '深渊管理端' }}</div>
+      <AdminSideMenu :collapsed="collapsed" />
     </el-aside>
 
     <!-- 手机端抽屉菜单 -->
     <el-drawer v-model="sidebarOpen" direction="ltr" :size="220" :with-header="false" class="side-drawer">
       <div class="logo">深渊管理端</div>
-      <el-menu :default-active="$route.path" router background-color="#304156" text-color="#bfcbd9" active-text-color="#409eff" @select="sidebarOpen = false">
-        <template v-if="identity.role">
-          <el-menu-item v-for="m in visibleMenus" :key="m.path" :index="m.path">
-            <el-icon><component :is="m.icon" /></el-icon><span>{{ m.label }}</span>
-          </el-menu-item>
-        </template>
-      </el-menu>
+      <AdminSideMenu @select="sidebarOpen = false" />
     </el-drawer>
 
     <el-container>
       <el-header class="topbar">
         <div class="topbar-left">
-          <el-button class="menu-toggle" :icon="null" circle size="default" @click="sidebarOpen = true">
+          <el-button class="menu-toggle" circle size="default" @click="sidebarOpen = true">
             <el-icon><Expand /></el-icon>
+          </el-button>
+          <el-button class="collapse-toggle" circle size="default" :title="collapsed ? '展开侧栏' : '收起侧栏'" @click="toggleCollapsed">
+            <el-icon><Expand v-if="collapsed" /><Fold v-else /></el-icon>
           </el-button>
           <div class="field">赛季：
             <el-select v-if="season.seasons.length" v-model="season.currentSeasonId" @change="onSeasonChange" size="default" class="season-select">
@@ -95,29 +86,29 @@
 </template>
 
 <script setup>
-import { ref, computed, onMounted } from 'vue'
+import { ref, onMounted } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useIdentityStore } from '../stores/identity'
 import { useSeasonStore } from '../stores/season'
 import { useRouter } from 'vue-router'
 import { apiCreateSeason, apiUpdateSeason } from '../api'
+import AdminSideMenu from '../components/AdminSideMenu.vue'
 const identity = useIdentityStore()
 const season = useSeasonStore()
 const router = useRouter()
 
 // 手机端抽屉菜单
 const sidebarOpen = ref(false)
-const allMenus = [
-  { path: '/admin/roster', icon: 'User', label: '成员管理', adminOnly: true },
-  { path: '/admin/squads', icon: 'Setting', label: '小队管理', adminOnly: true },
-  { path: '/admin/upload', icon: 'Upload', label: '上传战报', adminOnly: true },
-  { path: '/admin/loss', icon: 'EditPen', label: '填写丢符层数', adminOnly: false },
-  { path: '/admin/loss-stats', icon: 'DataLine', label: '丢符统计', adminOnly: true },
-  { path: '/admin/full', icon: 'DataAnalysis', label: '完整成绩', adminOnly: false },
-  { path: '/admin/table', icon: 'Grid', label: '深渊表', adminOnly: false },
-  { path: '/admin/bottom15', icon: 'Warning', label: '后15名预警', adminOnly: true },
-]
-const visibleMenus = computed(() => allMenus.filter(m => !m.adminOnly || identity.isAdmin))
+
+// 侧栏图标态（localStorage 记忆；首次访问时窄屏默认收起）
+const COLLAPSE_KEY = 'abyss_sidebar_collapsed'
+const storedCollapse = localStorage.getItem(COLLAPSE_KEY)
+const collapsed = ref(storedCollapse != null ? storedCollapse === '1' : window.innerWidth <= 1024)
+
+function toggleCollapsed() {
+  collapsed.value = !collapsed.value
+  localStorage.setItem(COLLAPSE_KEY, collapsed.value ? '1' : '0')
+}
 
 // 赛季管理对话框
 const seasonDlgVisible = ref(false)
@@ -213,8 +204,9 @@ onMounted(async () => {
 
 <style scoped>
 .admin-shell { height: 100vh; }
-.side-desktop { background: #304156; }
-.logo { color: #fff; font-size: 18px; font-weight: bold; padding: 20px 16px; text-align: center; border-bottom: 1px solid #3a4a5e; }
+.side-desktop { background: #304156; transition: width .2s; overflow-x: hidden; }
+.logo { color: #fff; font-size: 18px; font-weight: bold; padding: 20px 16px; text-align: center; border-bottom: 1px solid #3a4a5e; white-space: nowrap; overflow: hidden; }
+.logo.mini { font-size: 15px; padding: 20px 4px; }
 
 .topbar {
   background: #fff;
@@ -227,6 +219,7 @@ onMounted(async () => {
 .topbar-left { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
 .topbar-right { display: flex; align-items: center; gap: 12px; white-space: nowrap; }
 .menu-toggle { display: none; }
+.collapse-toggle { display: inline-flex; }
 .season-select { width: 120px; }
 .round-select { width: 220px; }
 
@@ -239,6 +232,7 @@ onMounted(async () => {
 @media (max-width: 768px) {
   .side-desktop { display: none; }
   .menu-toggle { display: inline-flex; }
+  .collapse-toggle { display: none; }
   .topbar {
     height: auto;
     min-height: 50px;

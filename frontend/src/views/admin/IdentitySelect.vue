@@ -2,7 +2,7 @@
   <div class="wrap">
     <el-card>
       <h2>选择身份</h2>
-      <p class="tip">无登录，仅前端记忆身份。管理端需输入密码，请保密。</p>
+      <p class="tip">管理端需密码登录；登录后 token 有有效期，过期或失效会自动回到本页。队长身份沿用原有方式。</p>
       <el-form label-width="100px">
         <el-form-item label="身份">
           <el-radio-group v-model="form.role">
@@ -32,7 +32,7 @@ import { reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { useIdentityStore } from '../../stores/identity'
-import { apiVerifyPassword } from '../../api'
+import { apiAdminLogin, setAdminToken } from '../../api'
 
 const router = useRouter()
 const identity = useIdentityStore()
@@ -51,11 +51,8 @@ async function onEnter() {
     }
     loading.value = true
     try {
-      const r = await apiVerifyPassword(form.password)
-      if (!r.ok) {
-        ElMessage.error('密码错误')
-        return
-      }
+      const r = await apiAdminLogin(form.password)
+      setAdminToken(r.token)
       identity.setAdmin()
       router.push('/admin/upload')
     } catch (e) {
