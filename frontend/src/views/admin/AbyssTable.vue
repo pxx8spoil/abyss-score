@@ -22,6 +22,7 @@
         <h3 style="margin:8px 0">
           {{ table.round_date }} ({{ table.week_key }})
           <el-tag v-if="table.is_locked" type="warning" effect="dark" style="margin-left:8px">已结算锁定</el-tag>
+          <span v-if="snapshotInfo" style="margin-left:8px;font-size:12px;color:#909399">{{ snapshotInfo }}</span>
         </h3>
         <el-alert v-if="table.pending_squads && table.pending_squads.length > 0" type="warning" :closable="false" show-icon style="margin-bottom: 12px">
           <template #title>
@@ -69,14 +70,16 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import { apiSeasons, apiRounds, apiAdminAbyssTable, apiExportAbyssTableUrl } from '../../api'
+import { snapshotTimeText } from '../../utils/snapshotTime'
 
 const seasons = ref([])
 const seasonId = ref(null)
 const rounds = ref([])
 const roundId = ref(null)
 const table = ref(null)
+const snapshotInfo = computed(() => snapshotTimeText(table.value))
 
 function formatNum(n) { return Number(n).toLocaleString() }
 function rowClass({ row }) { return row.red_bottom15 ? 'row-bottom15' : '' }

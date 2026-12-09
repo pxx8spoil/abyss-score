@@ -269,30 +269,56 @@ def settle_round(
     reason: str = "manual",
     operator: str | None = None,
     commit: bool = True,
+    edited: bool = False,
 ) -> dict:
-    """生成/刷新快照并锁定该轮。"""
+    """生成/刷新快照并锁定该轮。
+
+    snapshot_at 只在首次结算时写入；后续任何编辑/重算/重建快照都不覆盖。
+    编辑触发的首次快照（从未结算）会同时写 snapshot_at 与 snapshot_edited_at。
+    """
     rnd = db.get(AbyssRound, round_id)
     if rnd is None:
         raise ValueError(f"轮次 {round_id} 不存在")
     payload = build_snapshot(db, round_id)
-    payload["settlement"] = {
-        "reason": reason,
-        "operator": operator or "system",
-        "settled_at": datetime.now().isoformat(timespec="seconds"),
-    }
     now = datetime.now()
+
+    def _iso(value: datetime | None) -> str | None:
+        return value.isoformat(timespec="seconds") if value else None
+
+    first_settlement = rnd.snapshot_at is None
+    previous = (rnd.snapshot_payload or {}).get("settlement") or {}
+    if first_settlement:
+        rnd.snapshot_at = now
+        if edited:
+            rnd.snapshot_edited_at = now
+    else:
+        rnd.snapshot_edited_at = now
+
+    # settlement.settled_at 同样保留首次结算时间，编辑只追加 edited_at
+    settlement = {
+        "reason": previous.get("reason") or reason,
+        "operator": previous.get("operator") or operator or "system",
+        "settled_at": previous.get("settled_at") or _iso(rnd.snapshot_at),
+    }
+    if not first_settlement or edited:
+        settlement["edited_at"] = _iso(rnd.snapshot_edited_at) or now.isoformat(timespec="seconds")
+        settlement["last_edit_reason"] = reason
+        settlement["last_editor"] = operator or "system"
+    payload["settlement"] = settlement
+
     rnd.snapshot_payload = payload
-    rnd.snapshot_at = now
     rnd.is_locked = True
     if commit:
         db.commit()
         db.refresh(rnd)
     else:
         db.flush()
+
     return {
         "round_id": rnd.id,
         "week_key": rnd.week_key,
-        "snapshot_at": now.isoformat(timespec="seconds"),
+        "snapshot_at": _iso(rnd.snapshot_at),
+        "snapshot_edited_at": _iso(rnd.snapshot_edited_at),
         "is_locked": True,
         "results": len(payload.get("results") or []),
         "layers": len(payload.get("layers") or []),
@@ -325,6 +351,7 @@ def refresh_locked_snapshot(
         reason=f"{action}_historical_edit",
         operator=operator,
         commit=False,
+        edited=True,
     )
     db.commit()
 

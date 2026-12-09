@@ -15,6 +15,7 @@
         </el-form-item>
         <el-form-item>
           <el-tag v-if="currentRoundIsLocked" type="warning" effect="dark">已结算锁定</el-tag>
+          <span v-if="snapshotInfo" style="margin-left:8px;font-size:12px;color:#909399">{{ snapshotInfo }}</span>
           <el-tag v-if="historyEditMode" type="danger" style="margin-left:6px">历史编辑模式</el-tag>
           <el-button v-if="currentRoundIsLocked && !historyEditMode" type="warning" plain size="small" style="margin-left:8px" @click="enterHistoryEdit">编辑历史数据</el-button>
           <el-button @click="recompute" :loading="recomputing" :disabled="isHistoryReadonly">重新计算</el-button>
@@ -76,6 +77,7 @@
 import { ref, computed, h, onMounted } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { apiSeasons, apiRounds, apiFullResults, apiRecompute, apiExportAbyssTableUrl } from '../../api'
+import { snapshotTimeText } from '../../utils/snapshotTime'
 
 const seasons = ref([])
 const seasonId = ref(null)
@@ -89,6 +91,7 @@ const currentRound = computed(() => rounds.value.find(r => r.id === roundId.valu
 const currentRoundIsLocked = computed(() => !!currentRound.value?.is_locked)
 const isHistoryReadonly = computed(() => currentRoundIsLocked.value && !historyEditMode.value)
 const currentSeasonCode = computed(() => seasons.value.find(s => s.id === seasonId.value)?.season_code || '')
+const snapshotInfo = computed(() => snapshotTimeText(currentRound.value))
 
 async function enterHistoryEdit() {
   const r = currentRound.value

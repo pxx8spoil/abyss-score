@@ -27,7 +27,8 @@ class AbyssRound(Base):
     # 结算快照：轮次结束时锁定当时的成绩、符比例与逐层数据。
     # snapshot_at 非空即视为已锁定；is_locked 显式冗余，便于查询与展示。
     snapshot_payload: Mapped[dict | None] = mapped_column(JSON, nullable=True, comment="结算快照 JSON")
-    snapshot_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="快照生成时间")
+    snapshot_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="首次结算时间，后续编辑不覆盖")
+    snapshot_edited_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment="快照最后编辑时间")
     is_locked: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0", comment="是否已结算锁定"
     )

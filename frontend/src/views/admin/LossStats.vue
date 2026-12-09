@@ -11,6 +11,7 @@
             <el-option v-for="r in rounds" :key="r.id" :label="`${r.round_date} (${r.week_key})`" :value="r.id" />
           </el-select>
           <el-tag v-if="currentRoundIsLocked" type="warning" effect="dark">已结算锁定</el-tag>
+          <span v-if="snapshotInfo" style="font-size:12px;color:#909399">{{ snapshotInfo }}</span>
           <el-tag v-if="historyEditMode" type="danger">历史编辑模式</el-tag>
           <el-button v-if="currentRoundIsLocked && !historyEditMode" type="warning" plain @click="enterHistoryEdit">编辑历史数据</el-button>
           <el-button @click="openLayerConfigDlg" :disabled="isHistoryReadonly">层配置</el-button>
@@ -125,6 +126,7 @@
         <div style="font-weight:600; margin-bottom:6px">
           当前赛季：{{ currentSeasonCode }} · 当前轮次：{{ currentRoundLabel }}
         </div>
+        <div v-if="snapshotInfo" style="font-size:12px; color:#909399; margin-bottom:6px">{{ snapshotInfo }}</div>
         <el-alert
           v-if="isHistoryReadonly"
           type="warning"
@@ -200,6 +202,7 @@ import {
   apiLayerConfigs, apiSaveLayerConfigs, apiRecomputeRound,
   apiCreateSeasonBoss, apiSeasonBossMatchPreview,
 } from '../../api'
+import { snapshotTimeText } from '../../utils/snapshotTime'
 
 const seasons = ref([])
 const seasonId = ref(null)
@@ -234,6 +237,7 @@ const currentRoundLabel = computed(() => {
 })
 const currentRoundIsLocked = computed(() => !!currentRound.value?.is_locked)
 const isHistoryReadonly = computed(() => currentRoundIsLocked.value && !historyEditMode.value)
+const snapshotInfo = computed(() => snapshotTimeText(currentRound.value))
 
 function bossName(layer) {
   const r = layerRows.value.find(x => x.layer === layer)

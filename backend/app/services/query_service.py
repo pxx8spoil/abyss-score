@@ -186,6 +186,7 @@ def _build_abyss_table(
         "week_key": rnd.week_key if rnd else None,
         "is_locked": bool(rnd.is_locked or rnd.snapshot_at) if rnd else False,
         "snapshot_at": str(rnd.snapshot_at) if rnd and rnd.snapshot_at else None,
+        "snapshot_edited_at": str(rnd.snapshot_edited_at) if rnd and rnd.snapshot_edited_at else None,
         "pending_squads": sorted(pending_squads),
         "squads": squads_out,
     }

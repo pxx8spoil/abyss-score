@@ -436,6 +436,7 @@ def get_round_snapshot(round_id: int, db: Session = Depends(get_db)):
         "week_key": rnd.week_key,
         "is_locked": round_snapshot_service.is_locked(rnd),
         "snapshot_at": str(rnd.snapshot_at) if rnd.snapshot_at else None,
+        "snapshot_edited_at": str(rnd.snapshot_edited_at) if rnd.snapshot_edited_at else None,
         "snapshot": rnd.snapshot_payload,
     }
 

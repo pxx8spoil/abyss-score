@@ -27,6 +27,7 @@ _NEW_COLUMNS = {
     "abyss_rounds": [
         ("snapshot_payload", "JSON NULL"),
         ("snapshot_at", "DATETIME NULL"),
+        ("snapshot_edited_at", "DATETIME NULL"),
         ("is_locked", "TINYINT(1) NOT NULL DEFAULT 0"),
     ],
     "round_edit_audit_log": [

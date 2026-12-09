@@ -39,4 +39,5 @@ def list_rounds(season_id: int | None = None, db: Session = Depends(get_db)):
         "title": r.title,
         "is_locked": bool(r.is_locked or r.snapshot_at),
         "snapshot_at": str(r.snapshot_at) if r.snapshot_at else None,
+        "snapshot_edited_at": str(r.snapshot_edited_at) if r.snapshot_edited_at else None,
     } for r in rows]
