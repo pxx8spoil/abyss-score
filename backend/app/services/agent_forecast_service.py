@@ -105,13 +105,14 @@ def _default_models() -> list[dict]:
                 "temperature": 0.3,
                 "top_p": 0.9,
                 "max_tokens": 4096,
+                "json_mode": True,
                 "response_format": {"type": "json_object"},
             },
             "sort_order": 1,
             "note": (
                 "显示名 Qwen3.8-max；真实 model_id=qwen3.8-max（DashScope 实测可用）；"
                 "reasoning token 计数口径与 max_tokens 不一致，实测 tokens_out 可达 8394；"
-                "已开启 response_format=json_object（实测支持）。"
+                "已开启 structured output（json_mode=true，实测支持）。"
             ),
         },
         {
@@ -126,13 +127,14 @@ def _default_models() -> list[dict]:
                 "temperature": 0.3,
                 "top_p": 0.9,
                 "max_tokens": 12288,
+                "json_mode": True,
                 "response_format": {"type": "json_object"},
             },
             "sort_order": 2,
             "note": (
                 "显示名 Qwen4-max；真实 model_id=qwen4-max（DashScope 实测可用）；"
                 "reasoning 模型，空正文会自动提额重试（上限 16384）；"
-                "已开启 response_format=json_object（实测支持）。"
+                "已开启 structured output（json_mode=true，实测支持）。"
             ),
         },
     ]
@@ -207,7 +209,9 @@ def ensure_defaults(db: Session) -> None:
         wanted = int(item["params"].get("max_tokens") or 0)
         if int(params.get("max_tokens") or 0) < wanted:
             params["max_tokens"] = wanted
-        if params.get("response_format") is None:
+        if params.get("json_mode") is None:
+            params["json_mode"] = True
+        if params.get("json_mode") and "response_format" not in params:
             params["response_format"] = {"type": "json_object"}
         row.params = params
         if (row.note or "").startswith("显示名"):
@@ -709,8 +713,12 @@ def _post_chat(
     params = {
         name: value
         for name, value in (model.params or {}).items()
-        if name != "timeout_seconds"
+        if name not in ("timeout_seconds", "json_mode")
     }
+    if not (model.params or {}).get("json_mode", True):
+        params.pop("response_format", None)
+    elif "response_format" not in params:
+        params["response_format"] = {"type": "json_object"}
     if max_tokens_override:
         params["max_tokens"] = max_tokens_override
     body = {
