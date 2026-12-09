@@ -1,0 +1,376 @@
+"""参照样本筛选、分层聚合、收缩与置信度。
+
+按 docs/talisman_forecast_agent_design.md 1.2 / 3.3 / 3.4 / 5.2：
+- 五级参照桶：当前赛季同属性 -> 当前赛季同等级 -> 其他赛季同属性 ->
+  其他赛季同等级 -> 全局兜底；
+- 每赛季前 3 轮不参与参考；
+- 权重 = exp(-Δweeks/12) × match_weight；
+- 跨赛季样本乘 (1 + 目标赛季 delta)；
+- 加权中位数聚合，n_eff >= 4 停止加桶；
+- 小样本收缩 k=5；同层无样本时按相邻层 / 全局比例退化。
+"""
+from __future__ import annotations
+
+import math
+from datetime import date
+
+from app.services.talisman_forecast.constants import (
+    DECAY,
+    FIRST_N_ROUNDS_EXCLUDED,
+    MATCH_WEIGHT,
+    N_EFF_STOP,
+    SHRINK_K,
+    TIME_DECAY_WEEKS,
+)
+from app.services.talisman_forecast.attributes import attribute_components
+
+# (桶标识, 权重键, 退化级别)
+BUCKETS = [
+    ("current_season_same_attr", "same_season_same_attr", "L0"),
+    ("current_season_same_level", "same_season_same_level", "L1"),
+    ("other_season_same_attr", "other_season_same_attr", "L2"),
+    ("other_season_same_level", "other_season_same_level", "L3"),
+    ("global", "global", "L5"),
+]
+
+
+def _sample_date(sample: dict) -> date | None:
+    raw = sample.get("round_date")
+    if not raw:
+        return None
+    try:
+        return date.fromisoformat(str(raw)[:10])
+    except ValueError:
+        return None
+
+
+def _weighted_median(pairs: list[tuple[float, float]]) -> float | None:
+    pairs = [(float(v), float(w)) for v, w in pairs if w > 0 and v is not None]
+    if not pairs:
+        return None
+    pairs.sort(key=lambda x: x[0])
+    total = sum(w for _, w in pairs)
+    if total <= 0:
+        return None
+    acc = 0.0
+    for value, weight in pairs:
+        acc += weight
+        if acc >= total / 2.0:
+            return value
+    return pairs[-1][0]
+
+
+def _weighted_stats(pairs: list[tuple[float, float]]) -> tuple[float | None, float | None, float]:
+    pairs = [(float(v), float(w)) for v, w in pairs if w > 0 and v is not None]
+    if not pairs:
+        return None, None, 0.0
+    total = sum(w for _, w in pairs)
+    mean = sum(v * w for v, w in pairs) / total
+    var = sum(w * (v - mean) ** 2 for v, w in pairs) / total
+    n_eff = (total ** 2) / sum(w * w for _, w in pairs)
+    return mean, math.sqrt(var), n_eff
+
+
+class _Context:
+    def __init__(
+        self,
+        target_id: int,
+        target_date: date | None,
+        target_season_id: int,
+        attribute: str | None,
+        level: str | None,
+        delta: float,
+        configs: dict[int, dict],
+        infos: dict[int, dict],
+        samples: list[dict],
+    ):
+        self.target_id = target_id
+        self.target_date = target_date
+        self.target_season_id = target_season_id
+        self.attribute = attribute if attribute and attribute != "other" else None
+        self.attribute_set = attribute_components(self.attribute)
+        self.level = level if level and level != "other" else None
+        self.delta = float(delta or 0.0)
+        self.configs = configs
+        self.infos = infos
+        self.eligible = self._build_eligible(samples)
+
+    def _build_eligible(self, samples: list[dict]) -> list[dict]:
+        out = []
+        for s in samples:
+            if s.get("seq") is None or int(s["seq"]) <= FIRST_N_ROUNDS_EXCLUDED:
+                continue
+            d = _sample_date(s)
+            if d is None:
+                continue
+            if self.target_date is not None and (d, int(s["round_id"])) >= (self.target_date, self.target_id):
+                continue
+            if not s.get("boss_hp") or not s.get("talisman_damage"):
+                continue
+            out.append(s)
+        return out
+
+    def weight(self, sample: dict, match_weight: float) -> float:
+        d = _sample_date(sample)
+        weeks = 0.0
+        if self.target_date is not None and d is not None:
+            weeks = max(0.0, (self.target_date - d).days / 7.0)
+        return math.exp(-weeks / TIME_DECAY_WEEKS) * match_weight
+
+    def adjust(self, sample: dict, kind: str) -> float:
+        value = float(sample.get(f"d1_{kind}") or 0.0)
+        if int(sample["season_id"]) != self.target_season_id:
+            value *= (1.0 + self.delta)
+        return value
+
+
+def _bucket_samples(ctx: _Context, layer: int) -> list[tuple[str, str, list[dict]]]:
+    """返回 [(match_weight_key, fallback_level, samples)]，五级互不重复。"""
+    b1, b2, b3, b4 = [], [], [], []
+    used_rounds: set[int] = set()
+    for s in ctx.eligible:
+        if int(s["layer"]) != layer:
+            continue
+        rid = int(s["round_id"])
+        same_season = int(s["season_id"]) == ctx.target_season_id
+        same_attr = bool(ctx.attribute_set & attribute_components(s.get("attribute_canonical")))
+        same_level = bool(ctx.level) and s.get("attribute_level") == ctx.level
+        if same_season and same_attr:
+            b1.append(s)
+            used_rounds.add(rid)
+        elif same_season and same_level:
+            b2.append(s)
+            used_rounds.add(rid)
+        elif (not same_season) and same_attr:
+            b3.append(s)
+            used_rounds.add(rid)
+        elif (not same_season) and same_level:
+            b4.append(s)
+            used_rounds.add(rid)
+    b5 = [
+        s for s in ctx.eligible
+        if int(s["layer"]) == layer and int(s["round_id"]) not in used_rounds
+    ]
+    buckets = [b1, b2, b3, b4, b5]
+    return [
+        (BUCKETS[i][1], BUCKETS[i][2], buckets[i])
+        for i in range(5)
+    ]
+
+
+def _layer_prior(ctx: _Context, layer: int, kind: str) -> tuple[float | None, str | None]:
+    """同层全属性 -> 相邻层比例 -> 全局同层 -> 全局全层比例 -> r=0.5。"""
+    cfg = ctx.configs.get(layer) or {}
+    H_target = float(cfg.get("boss_hp") or 0)
+
+    same_layer = [s for s in ctx.eligible if int(s["layer"]) == layer]
+    if same_layer:
+        value = _weighted_median([
+            (ctx.adjust(s, kind), ctx.weight(s, 1.0)) for s in same_layer
+        ])
+        if value and value > 0:
+            return value, "same_layer_all_attr"
+
+    for pred in (
+        lambda s: bool(ctx.attribute_set & attribute_components(s.get("attribute_canonical"))),
+        lambda s: bool(ctx.level) and s.get("attribute_level") == ctx.level,
+        lambda s: True,
+    ):
+        neighbor = [
+            s for s in ctx.eligible
+            if 0 < abs(int(s["layer"]) - layer) <= 2 and pred(s)
+        ]
+        if not neighbor:
+            continue
+        pairs = []
+        for s in neighbor:
+            ratio = ctx.adjust(s, kind) / float(s["boss_hp"])
+            dl = abs(int(s["layer"]) - layer)
+            value = ratio * H_target * (DECAY ** dl)
+            if value > 0:
+                pairs.append((value, ctx.weight(s, 1.0)))
+        value = _weighted_median(pairs)
+        if value and value > 0:
+            return value, "neighbor_layer"
+
+    pairs = []
+    for s in ctx.eligible:
+        ratio = ctx.adjust(s, kind) / float(s["boss_hp"])
+        value = ratio * H_target
+        if value > 0:
+            pairs.append((value, ctx.weight(s, 1.0)))
+    value = _weighted_median(pairs)
+    if value and value > 0:
+        return value, "global_layer_ratio"
+
+    if H_target > 0:
+        return 0.5 * H_target, "half_hp"
+    return None, None
+
+
+def _confidence(
+    n_eff: float,
+    cv: float,
+    completeness: float,
+    cross_layer: bool,
+    pure_prior: bool,
+) -> tuple[str, float]:
+    score = (
+        0.40 * min(1.0, n_eff / 8.0)
+        + 0.25 * max(0.0, 1.0 - cv / 0.4)
+        + 0.20 * completeness
+        + 0.15 * (0.0 if cross_layer else 1.0)
+    )
+    if pure_prior or n_eff < 2:
+        return "low", round(score, 4)
+    if n_eff >= 8 and cv <= 0.25 and not cross_layer:
+        return "high", round(score, 4)
+    if n_eff >= 4 and cv <= 0.4:
+        return "medium", round(score, 4)
+    return "low", round(score, 4)
+
+
+def estimate_layers(
+    db,
+    target_id: int,
+    target_date: date | None,
+    target_season_id: int,
+    attribute_canonical: str | None,
+    attribute_level: str | None,
+    strength_delta: float,
+    samples_pool: list[dict],
+    configs: dict[int, dict],
+    infos: dict[int, dict],
+    layers: list[int],
+) -> dict[int, dict]:
+    ctx = _Context(
+        target_id=target_id,
+        target_date=target_date,
+        target_season_id=target_season_id,
+        attribute=attribute_canonical,
+        level=attribute_level,
+        delta=strength_delta,
+        configs=configs,
+        infos=infos,
+        samples=samples_pool,
+    )
+
+    results: dict[int, dict] = {}
+    for layer in layers:
+        selected: list[tuple[dict, float]] = []
+        fallback_level = None
+        matched_bucket = None
+        for match_key, tag, bucket in _bucket_samples(ctx, layer):
+            mw = MATCH_WEIGHT[match_key]
+            selected.extend((s, ctx.weight(s, mw)) for s in bucket)
+            if not selected:
+                continue
+            _, _, n_eff_now = _weighted_stats([
+                (ctx.adjust(s, "mid"), w) for s, w in selected
+            ])
+            fallback_level = tag
+            matched_bucket = match_key
+            if n_eff_now >= N_EFF_STOP:
+                break
+
+        pairs_mid = [(ctx.adjust(s, "mid"), w) for s, w in selected]
+        sample_mid = _weighted_median(pairs_mid)
+        mean, std, n_eff = _weighted_stats(pairs_mid)
+        cv = 0.0
+        if mean and mean > 0:
+            cv = (std or 0.0) / mean
+
+        if not selected or not sample_mid or sample_mid <= 0:
+            prior_values = {}
+            prior_kinds = {}
+            for kind in ("low", "mid", "high"):
+                value, pk = _layer_prior(ctx, layer, kind)
+                prior_values[kind] = value or 0.0
+                prior_kinds[kind] = pk
+            prior_kind = prior_kinds.get("mid")
+            d1_low = prior_values["low"]
+            d1_mid = prior_values["mid"]
+            d1_high = prior_values["high"]
+            n_eff = 0.0
+            cv = 0.0
+            if prior_kind == "neighbor_layer":
+                fallback_level = "L4"
+            elif prior_kind == "same_layer_all_attr":
+                fallback_level = "L5"
+            else:
+                fallback_level = "L6"
+            cross_layer = fallback_level in ("L4", "L6")
+            pure_prior = True
+        else:
+            prior_values = {}
+            prior_kinds = {}
+            for kind in ("low", "mid", "high"):
+                value, pk = _layer_prior(ctx, layer, kind)
+                prior_values[kind] = value or 0.0
+                prior_kinds[kind] = pk
+            prior_kind = prior_kinds.get("mid")
+            shrunk = {}
+            for kind in ("low", "mid", "high"):
+                base = _weighted_median([
+                    (ctx.adjust(s, kind), w) for s, w in selected
+                ]) or 0.0
+                prior = prior_values[kind] if prior_values[kind] > 0 else base
+                shrunk[kind] = (n_eff * base + SHRINK_K * prior) / (n_eff + SHRINK_K)
+            d1_low, d1_mid, d1_high = shrunk["low"], shrunk["mid"], shrunk["high"]
+            cross_layer = fallback_level in ("L4", "L6")
+            pure_prior = False
+
+        d1_low = max(0.0, min(d1_low, d1_mid))
+        d1_high = max(d1_high, d1_mid)
+
+        info = ctx.infos.get(layer) or {}
+        cfg = ctx.configs.get(layer) or {}
+        completeness = (
+            (1.0 if (cfg.get("boss_hp") or 0) > 0 else 0.0)
+            + (1.0 if (cfg.get("talisman_damage") or 0) > 0 else 0.0)
+            + (1.0 if info.get("boss_name") else 0.0)
+        ) / 3.0
+
+        confidence, confidence_score = _confidence(
+            n_eff, cv, completeness, cross_layer, pure_prior
+        )
+
+        round_ids = sorted({int(s["round_id"]) for s, _ in selected})
+        similar = []
+        for s, w in selected:
+            similar.append({
+                "round_id": s["round_id"],
+                "week_key": s.get("week_key"),
+                "season_code": s.get("season_code"),
+                "layer": s["layer"],
+                "times": s.get("times"),
+                "weight": round(w, 4),
+                "d1_mid": round(ctx.adjust(s, "mid"), 2),
+                "source": s.get("case"),
+            })
+        similar.sort(key=lambda x: -x["weight"])
+
+        results[layer] = {
+            "layer": layer,
+            "boss_hp": cfg.get("boss_hp") or 0,
+            "talisman_damage": cfg.get("talisman_damage") or 0,
+            "boss_name": info.get("boss_name"),
+            "d1_mid": d1_mid,
+            "d1_low": d1_low,
+            "d1_high": d1_high,
+            "d1_ratio": (d1_mid / cfg["boss_hp"]) if cfg.get("boss_hp") else None,
+            "n_eff": round(n_eff, 4),
+            "cv": round(cv, 4),
+            "sample_count": len(selected),
+            "matched_rounds": len(round_ids),
+            "matched_round_ids": round_ids,
+            "fallback_level": fallback_level,
+            "matched_bucket": matched_bucket,
+            "prior_kind": prior_kind,
+            "cross_layer": cross_layer,
+            "pure_prior": pure_prior,
+            "confidence": confidence,
+            "confidence_score": confidence_score,
+            "similar_rounds": similar[:20],
+        }
+    return results

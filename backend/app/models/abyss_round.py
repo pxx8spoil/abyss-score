@@ -18,6 +18,9 @@ class AbyssRound(Base):
     week_key: Mapped[str] = mapped_column(String(32), nullable=False, comment="如 S16-W03")
     title: Mapped[str | None] = mapped_column(String(255), nullable=True, comment="战报原始标题")
     element: Mapped[str | None] = mapped_column(String(32), nullable=True, comment="当周深渊属性，如风系/水系")
+    attribute_canonical: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True, comment="规范化属性")
+    attribute_level: Mapped[str | None] = mapped_column(String(8), nullable=True, index=True, comment="top1/top2/other")
+    attribute_note: Mapped[str | None] = mapped_column(String(128), nullable=True, comment="属性归一说明，如 3×top2 折算 top1")
 
     created_at: Mapped[str] = mapped_column(DateTime, server_default=func.now())
 

@@ -21,14 +21,15 @@ LAYERS = list(range(settings.ABYSS_LAYER_MIN, settings.ABYSS_LAYER_MAX + 1))
 
 
 def _load_hp_map(db: Session, round_id: int) -> dict[int, int]:
-    """读取该轮生效的各层 Boss 血量（近似值）。
+    """读取该轮生效的各层 Boss 血量（万）。
 
-    DB 里 hp 是精确原始值（如 272500000），÷1,000,000 取整得到展示值（如 272）。
+    DB 里 hp 是精确原始值（如 272500000），÷10000 得到万口径（27250）。
+    旧实现误用 ÷1,000,000，把百万当成万，已统一修正。
     """
     from app.services import layer_config_service
     cfg = layer_config_service.get_effective_configs(db, round_id)
     return {
-        layer: max(1, cfg.get(layer, {}).get("boss_hp", 0) // 1_000_000)
+        layer: max(1, cfg.get(layer, {}).get("boss_hp", 0) // 10000)
         for layer in LAYERS
     }
 

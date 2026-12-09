@@ -53,6 +53,11 @@ desktop.ini
 # ===== 运行产物 =====
 .screenshots/
 
+# ===== 本地调试输出（探测脚本遗留）=====
+*_err*.txt
+check_out.json
+tempCodeRunnerFile.py
+
 # ===== 远端初始 .gitignore（Python 模板，合并保留；上方为本项目版本）=====
 
 # Byte-compiled / optimized / DLL files

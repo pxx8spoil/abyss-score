@@ -28,6 +28,25 @@ NEW_LAYERS = {
 DEFAULT_RATIO = 0.014
 
 
+def _ensure_damage_ratio(bind) -> None:
+    """旧库的 talisman_damage_chart 可能没有 damage_ratio 列（历史漂移），先补齐。"""
+    cols = {c["name"] for c in sa.inspect(bind).get_columns("talisman_damage_chart")}
+    if "damage_ratio" in cols:
+        return
+    op.add_column("talisman_damage_chart", sa.Column("damage_ratio", sa.Float(), nullable=True))
+    bind.execute(sa.text(
+        "UPDATE talisman_damage_chart "
+        "SET damage_ratio = CASE WHEN hp > 0 THEN talisman_damage / hp ELSE :ratio END"
+    ), {"ratio": DEFAULT_RATIO})
+    op.alter_column(
+        "talisman_damage_chart",
+        "damage_ratio",
+        existing_type=sa.Float(),
+        nullable=False,
+        server_default=str(DEFAULT_RATIO),
+    )
+
+
 def _current_ratio(bind) -> float:
     """取 73 层（当前最高层）的全局丢符比例；缺数据时回退 1.4%。"""
     ratio = bind.execute(
@@ -38,6 +57,7 @@ def _current_ratio(bind) -> float:
 
 def upgrade() -> None:
     bind = op.get_bind()
+    _ensure_damage_ratio(bind)
     ratio = _current_ratio(bind)
     for layer, hp in sorted(NEW_LAYERS.items()):
         damage = int(hp * ratio)

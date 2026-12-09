@@ -11,6 +11,11 @@ from app.models.member_nickname_log import MemberNicknameLog
 from app.models.round_layer_info import RoundLayerInfo
 from app.models.round_layer_config import RoundLayerConfig
 from app.models.squad_roster_snapshot import SquadRosterSnapshot
+from app.models.season_strength_delta import SeasonStrengthDelta, SeasonStrengthDeltaLog
+from app.models.high_cost_boss import HighCostBoss
+from app.models.season_boss import SeasonBoss
+from app.models.round_outcome import RoundOutcome
+from app.models.talisman_forecast import TalismanForecast, TalismanForecastFeedback
 
 __all__ = [
     "Squad",
@@ -25,4 +30,11 @@ __all__ = [
     "RoundLayerInfo",
     "RoundLayerConfig",
     "SquadRosterSnapshot",
+    "SeasonStrengthDelta",
+    "SeasonStrengthDeltaLog",
+    "HighCostBoss",
+    "SeasonBoss",
+    "RoundOutcome",
+    "TalismanForecast",
+    "TalismanForecastFeedback",
 ]

@@ -51,6 +51,8 @@
 - 去首尾空格、统一全半角；
 - 常见别名归一：`雷 → 雷系`、`风 → 风系`、`水 → 水系`、`火 → 火系`；
 - `愈战愈勇`、`忍术`、`武器`、`同舟共济` 保持原名；
+- `风系强化`、`风系·强化`、`风系强化版` 等价于 `风系`，其它同系后缀同理；
+- 同一周出现 3 个及以上 top2 加成时按 `top1` 处理，并在 `abyss_rounds.attribute_note` 记录“3×top2 折算 top1”；
 - 无法识别时归为 `other`，置信度降级，不阻断预测。
 
 参照样本按以下顺序取，前一级不够再补下一级：
@@ -104,6 +106,11 @@
 | 单层符伤害 | `T_L` | 来自该轮冻结层配置，通常为 `H_L × 1.4%` |
 
 > 口径已定：默认 100 人 × 每人 1 张 = 全周共享 100 张，不存在"每层独立 100 张"的第二套预算。若高级选项修改参战人数，预算同步改为 `N = 参战人数`。DP 必须在整周累计 `Σ q_L ≤ N` 下逐层分配；同时每层 `q_L ≤ N`，且每人每周最多投放 1 张。由于每层都是全员参战，只要 `Σ q_L ≤ N`，就能把符分配给不同的人，不需要额外的人-层分配约束。
+
+> **2026-12-08 本季覆盖口径**：
+> 1. 最高层按 **74** 截断，DP 不再规划 75 层；最高层预测和区间同步截到 74。
+> 2. 整周总耗时改为硬约束 **≤60 分钟**。50–55 层每层约 1 分钟（固定 6 分钟低层时长），56 层起仍按 1 次 2.5 分钟、1.5/2 次 5 分钟计。
+> 3. 约束变为：符 ≤100、失败 ≤5、总耗时 ≤60 分钟；目标仍为最高层 → 最短耗时 → 最少失败 → 最少符。
 
 ---
 
@@ -183,6 +190,7 @@ season_strength_delta_log
 abyss_rounds
 + attribute_canonical VARCHAR(32) NULL  -- 规范化后的属性，如 "风系"
 + attribute_level     VARCHAR(8)  NULL  -- top1 / top2 / other
++ attribute_note      VARCHAR(128) NULL -- 归一说明，如 "3×top2 折算 top1"
 + INDEX (attribute_canonical)
 + INDEX (attribute_level)
 ```
@@ -214,14 +222,21 @@ season_boss
 - canonical_name  VARCHAR(64) NOT NULL
 - aliases_json    JSON NULL
 - is_active       BOOLEAN NOT NULL DEFAULT TRUE
+- status          VARCHAR(16) NOT NULL DEFAULT 'draft'  -- draft/confirmed/disabled
+- alias_of        VARCHAR(64) NULL                      -- 别名指向的规范名
+- is_high_cost    BOOLEAN NOT NULL DEFAULT FALSE        -- 高消耗建议
+- high_cost_status VARCHAR(16) NOT NULL DEFAULT 'draft' -- 高消耗标记确认状态
+- confirmed_by    VARCHAR(64) NULL
+- confirmed_at    DATETIME NULL
 - note            VARCHAR(255) NULL
 - created_at      DATETIME DEFAULT NOW()
 - updated_at      DATETIME DEFAULT NOW() ON UPDATE NOW()
 - UNIQUE (season_id, canonical_name)
 - INDEX (season_id)
+- INDEX (status)
 ```
 
-每个赛季一份，管理端可增改；新 Boss 首次出现时由人工确认后加入。每周录入的 Boss 名先匹配自定义名单，再匹配当前赛季名单。
+每个赛季一份，管理端可增改；只有 `status=confirmed` 且 `is_active=true` 的记录参与匹配，`draft` 只做预览提示，`disabled` 不参与。自动提取结果一律为 `draft`，人工确认后生效。
 
 #### P0-2C `round_layer_info` 增加 Boss 匹配结果
 
@@ -594,8 +609,15 @@ for 每层 L:
 
 不推断本周会出现哪个 Boss，但每周人工录入的 Boss 名要能识别，才能决定伤害取值和提醒。维护两级名单：
 
-1. **自定义高消耗 Boss 名单** `high_cost_boss`：血影、绫翼、优子等，人工维护；
+1. **高消耗 Boss 名单**：由历史丢符数据统计候选，人工确认后生效；`season_boss.is_high_cost=true` 且 `high_cost_status=confirmed` 才按高消耗处理；
 2. **赛季 Boss 名单** `season_boss`：每个赛季一份，记录该赛季出现过的 Boss；新 Boss 由人工确认后加入。
+
+**高消耗候选口径**：
+
+- 只统计已到达层（`times>0`），排除当轮最高层；
+- 基线为同层其它 Boss 的丢符均值；
+- 丢符数 ≥10，且（高于基线 50% 或绝对高出 ≥10）算候选；
+- 候选写回 `is_high_cost=true`，但 `high_cost_status` 保持 `draft`，只提示不参与匹配。
 
 **每周录入流程**：
 
@@ -605,22 +627,28 @@ for 每层 L:
    - 精确命中规范名/别名：`score=1.0`；
    - 包含/被包含：`score=0.85`；
    - 编辑距离相似度 `1 - dist/max(len)`，≥ `0.75` 视为候选（错字、简称容错）；
-4. 优先级：**自定义名单 > 赛季名单 > 未识别**；命中自定义名单即按高消耗处理；
-5. 写入 `round_layer_info.boss_canonical` / `boss_match_type` / `boss_match_score` / `boss_match_note`。
+4. 优先级：**confirmed 高消耗 > confirmed 赛季 > 未识别**；命中高消耗即按高消耗处理；
+5. `draft` 记录不参与匹配，只写入“草稿候选：xxx（待确认）”提示；
+6. 写入 `round_layer_info.boss_canonical` / `boss_match_type` / `boss_match_score` / `boss_match_note`。
 
 **处理规则**：
 
 | 匹配结果 | 伤害取值 | 提示 |
 | --- | --- | --- |
-| 命中 `high_cost_boss` | 该层用 `D1_low`（保守） | "该层 Boss 属于高消耗名单，实际伤害可能低于模型" |
+| 命中 confirmed 高消耗 | 该层用 `D1_low`（保守） | "该层 Boss 属于高消耗名单，实际伤害可能低于模型" |
 | 命中 `season_boss` | 正常取历史 `D1_mid` | 无 |
 | 都不命中 | 用同层先验/相邻层外推，置信度 `low` | "未识别 Boss，已按层先验估算；请确认是否加入赛季 Boss 名单" |
 
 补充：
 
+- 高消耗层决策开关 `high_cost_mode`：
+  - `prefer_talisman`（默认）：优先 1 次 + 补符，只有该层补符不可行或剩余周符预算不够时才回退到 1.5/2 次；
+  - `prefer_attempts`（可选回退）：允许改打 1.5/2 次省符；
+  - 两种模式都仍然用 `D1_low` 估算高消耗层伤害。
 - 匹配阈值 `0.75` 可配置；低于阈值不强行匹配，避免把新 Boss 误认成老 Boss；
-- 同一层有多个候选时取最高分；分数相同优先自定义名单，其次更长名称；
-- 人工可以把"未识别"的 Boss 一键加入 `season_boss`，然后重新匹配该轮；
+- 同一层有多个候选时取最高分；分数相同优先 confirmed 高消耗，其次更长名称；
+- 未识别但存在 draft 记录时，只提示“草稿候选”，不改变匹配结果；
+- 人工确认后重新匹配该轮，confirmed 记录才参与；
 - 高消耗 Boss 的影响已经部分体现在历史 `D1` 分布里；这里改取 `D1_low` 是为了防止中位数低估尾部风险，不是另起一套算法。
 
 ### 4.5 不确定性与三情景

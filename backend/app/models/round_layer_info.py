@@ -18,3 +18,7 @@ class RoundLayerInfo(Base):
     boss_name: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="该层 Boss 名称")
     times: Mapped[float] = mapped_column(Float, default=0, nullable=False, comment="通关次数 0/1/1.5/2")
     remaining_hp: Mapped[float] = mapped_column(Float, default=0, nullable=False, comment="剩余血量（万），手动填写")
+    boss_canonical: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="匹配后的规范 Boss 名")
+    boss_match_type: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True, comment="high_cost/season/unknown")
+    boss_match_score: Mapped[float | None] = mapped_column(Float, nullable=True, comment="0~1")
+    boss_match_note: Mapped[str | None] = mapped_column(String(255), nullable=True)

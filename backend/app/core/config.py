@@ -33,6 +33,11 @@ class Settings:
     # 决定每周后多少名标记为后15名（劝退预警用）
     BOTTOM_N: int = int(os.getenv("ABYSS_BOTTOM_N", "15"))
 
+    # 高消耗层决策顺序：
+    # prefer_talisman：默认，优先补符保持 1 次，符不够或时间不允许才改次数
+    # prefer_attempts：可选回退，允许改打 1.5/2 次省符
+    HIGH_COST_MODE: str = os.getenv("ABYSS_HIGH_COST_MODE", "prefer_talisman")
+
     # 深渊层数范围：0 表示未丢符，56..75 为深渊层（新增层时只改这里的上限）
     ABYSS_LAYER_MIN: int = int(os.getenv("ABYSS_LAYER_MIN", "56"))
     ABYSS_LAYER_MAX: int = int(os.getenv("ABYSS_LAYER_MAX", "75"))

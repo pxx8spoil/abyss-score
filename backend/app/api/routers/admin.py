@@ -12,7 +12,7 @@ from app.core.database import get_db
 from app.models.abyss_round import AbyssRound
 from app.models.battle_report import BattleReport
 from app.models.season import Season
-from app.services import abyss_service, calc_service, manage_service, query_service, talisman_loss_service
+from app.services import abyss_service, boss_roster_service, calc_service, high_cost_analysis, manage_service, query_service, talisman_loss_service
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -28,6 +28,128 @@ def identity_info():
         ],
         "note": "无登录，靠网址保密。队长操作需携带 squad_no。",
     }
+
+
+# ===== 赛季 Boss 名单（可编辑/确认）=====
+@router.get("/season-bosses/field-spec")
+def season_boss_field_spec():
+    """可导入字段说明（管理页面后续接入）。"""
+    return {
+        "fields": boss_roster_service.FIELD_SPEC,
+        "status_rule": "只有 status=confirmed 且 is_active=true 的记录参与匹配；draft 只做预览提示；disabled 不参与。",
+        "import_endpoint": "POST /api/admin/season-bosses/import",
+        "example": {
+            "season_id": 4,
+            "default_status": "draft",
+            "rows": [
+                {"canonical_name": "优子", "aliases": ["优子（未翻车队伍速2）"],
+                 "is_high_cost": True, "note": "来源：S17-W46 L66,69"},
+                {"canonical_name": "残心 优子", "aliases": ["残心 优子"],
+                 "alias_of": "残心优子", "is_high_cost": False},
+            ],
+        },
+    }
+
+
+@router.get("/season-bosses")
+def list_season_bosses(
+    season_id: int | None = None,
+    status: str | None = None,
+    keyword: str | None = None,
+    db: Session = Depends(get_db),
+):
+    """查询 Boss 名单；返回出现过的赛季/周/层，便于定稿。"""
+    return boss_roster_service.list_bosses(db, season_id=season_id, status=status, keyword=keyword)
+
+
+@router.post("/season-bosses")
+def create_season_boss(payload: dict, db: Session = Depends(get_db)):
+    try:
+        return boss_roster_service.create_boss(db, payload)
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/season-bosses/batch-confirm")
+def batch_confirm_season_bosses(payload: dict, db: Session = Depends(get_db)):
+    """批量确认。payload: {ids:[...]} 或 {season_id:4}；可带 confirmed_by。"""
+    try:
+        return boss_roster_service.batch_confirm(
+            db,
+            ids=payload.get("ids"),
+            season_id=payload.get("season_id"),
+            confirmed_by=payload.get("confirmed_by", "admin"),
+        )
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e))
+
+
+@router.post("/season-bosses/import")
+def import_season_bosses(payload: dict, db: Session = Depends(get_db)):
+    """批量导入/更新。payload: {season_id, default_status, rows:[...]}"""
+    try:
+        return boss_roster_service.import_bosses(
+            db,
+            season_id=int(payload["season_id"]),
+            rows=payload.get("rows", []),
+            default_status=payload.get("default_status", "draft"),
+            overwrite_confirmed=bool(payload.get("overwrite_confirmed", False)),
+        )
+    except (KeyError, ValueError) as e:
+        raise HTTPException(400, str(e))
+
+
+@router.get("/season-bosses/match-preview")
+def preview_season_boss_match(
+    name: str,
+    season_id: int,
+    db: Session = Depends(get_db),
+):
+    """预览一个原始 Boss 名的匹配结果；draft 只作为候选提示。"""
+    return boss_roster_service.preview_match(db, name, season_id)
+
+
+@router.put("/season-bosses/{boss_id}")
+def update_season_boss(boss_id: int, payload: dict, db: Session = Depends(get_db)):
+    try:
+        return boss_roster_service.update_boss(db, boss_id, payload)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@router.delete("/season-bosses/{boss_id}")
+def delete_season_boss(boss_id: int, db: Session = Depends(get_db)):
+    try:
+        return boss_roster_service.delete_boss(db, boss_id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+# ===== 数据驱动的高消耗候选 =====
+@router.get("/high-cost-candidates")
+def get_high_cost_candidates(
+    abs_threshold: float = 10.0,
+    ratio_threshold: float = 0.5,
+    db: Session = Depends(get_db),
+):
+    """按历史丢符统计高消耗候选；只给建议，不自动确认。"""
+    return high_cost_analysis.analyze_high_cost(
+        db, abs_threshold=abs_threshold, ratio_threshold=ratio_threshold
+    )
+
+
+@router.post("/high-cost-candidates/refresh")
+def refresh_high_cost_candidates(
+    abs_threshold: float = 10.0,
+    ratio_threshold: float = 0.5,
+    db: Session = Depends(get_db),
+):
+    """重新计算并把候选写回 season_boss；is_high_cost 保留建议，high_cost_status 保持 draft。"""
+    analysis = high_cost_analysis.analyze_high_cost(
+        db, abs_threshold=abs_threshold, ratio_threshold=ratio_threshold
+    )
+    flags = high_cost_analysis.refresh_high_cost_flags(db, analysis)
+    return {"flags": flags, "candidates": analysis["candidates"]}
 
 
 # ===== 赛季 =====
