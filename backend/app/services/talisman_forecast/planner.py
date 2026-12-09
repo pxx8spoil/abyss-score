@@ -117,13 +117,15 @@ def solve_week(
     prefer_single_layers: set[int] | None = None,
     target_deaths: float | None = None,
     reserve_minutes: float = 0.0,
+    reserve_mode: str = "cap",
 ) -> dict:
     """在整周共享符数、失败预算与总耗时约束下求最优逐层方案。
 
     base_minutes 为 50-55 层固定低层耗时；总耗时包含这部分。
     target_deaths 非空时启用新目标：最高层 -> 失败次数贴近目标 -> 最短耗时 -> 最少符。
-    reserve_minutes 为最后进场预留时间，硬约束为
-    「累计耗时 + reserve_minutes <= max_total_minutes」。
+    reserve_minutes 为最后进场预留时间；reserve_mode="cap" 时硬约束为
+    「累计耗时 + reserve_minutes <= max_total_minutes」；
+    reserve_mode="validate_only" 时只做最后进场校验，不压缩 DP 可用时长。
     prefer_single_layers 中的层优先用 1 次 + 补符；剩余符预算不够时回退到 1.5/2 次。
     返回 {top_layer, total_talismans, total_time_minutes, failures_used,
     deaths_used, deaths_target, deaths_gap, plan}。
@@ -132,10 +134,14 @@ def solve_week(
     max_units = int(round(max_failures * 2))
     max_failures = float(max_failures)
     reserve_minutes = max(0.0, float(reserve_minutes or 0.0))
-    # 预留时间必须算在硬约束里，否则最后一次可能来不及进场
-    effective_cap = (
-        None if max_total_minutes is None else float(max_total_minutes) - reserve_minutes
-    )
+    reserve_mode = "validate_only" if reserve_mode == "validate_only" else "cap"
+    # cap：预留时间算进硬约束，避免最后一次来不及进场；
+    # validate_only：不压缩可用时长，只在结果里校验是否还放得下最后一次。
+    effective_cap = None
+    if max_total_minutes is not None:
+        effective_cap = float(max_total_minutes)
+        if reserve_mode == "cap":
+            effective_cap -= reserve_minutes
     effective_target = None
     if target_deaths is not None:
         effective_target = min(max(0.0, float(target_deaths)), max_failures)
@@ -209,6 +215,7 @@ def solve_week(
                 abs(effective_target) if effective_target is not None else None
             ),
             "reserve_minutes": reserve_minutes,
+            "reserve_mode": reserve_mode,
             "effective_max_total_minutes": effective_cap,
             "plan": [],
         }
@@ -237,6 +244,7 @@ def solve_week(
             if effective_target is not None else None
         ),
         "reserve_minutes": reserve_minutes,
+        "reserve_mode": reserve_mode,
         "effective_max_total_minutes": (
             None if effective_cap is None else round(effective_cap, 2)
         ),

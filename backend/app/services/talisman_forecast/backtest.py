@@ -43,6 +43,8 @@ def run_backtest(
     tier_config_override: dict | None = None,
     samples_pool_override: list[dict] | None = None,
     objective: str = "deaths_target",
+    settings_override: dict | None = None,
+    reserve_mode: str = "cap",
 ) -> dict:
     high_cost_mode = (high_cost_mode or settings.HIGH_COST_MODE or "prefer_talisman").strip().lower()
     if high_cost_mode not in {"prefer_attempts", "prefer_talisman"}:
@@ -50,7 +52,10 @@ def run_backtest(
     objective = (objective or "deaths_target").strip().lower()
     if objective not in {"deaths_target", "legacy"}:
         raise ValueError("objective 只能是 deaths_target 或 legacy")
-    cfg = forecast_settings_service.get_settings(db)
+    reserve_mode = (reserve_mode or "cap").strip().lower()
+    if reserve_mode not in {"cap", "validate_only"}:
+        raise ValueError("reserve_mode 只能是 cap 或 validate_only")
+    cfg = settings_override or forecast_settings_service.get_settings(db)
     max_total_minutes = float(cfg["max_total_minutes"])
     reserve_minutes = float(cfg.get("reserve_last_attempt_time") or 0.0)
     rounds = (
@@ -87,6 +92,9 @@ def run_backtest(
     deaths_target_hits = 0
     timeout_count = 0
     last_attempt_miss_count = 0
+    top_sum = 0
+    talisman_sum = 0
+    time_sum = 0.0
 
     for rnd in rounds:
         meta = seq_map.get(rnd.id, {})
@@ -143,6 +151,8 @@ def run_backtest(
                 high_cost_mode=high_cost_mode,
                 tier_config_override=tier_config,
                 objective=objective,
+                settings_override=cfg,
+                reserve_mode=reserve_mode,
             )
         except Exception as exc:  # 单轮失败不阻断整体回测
             skipped.append({
@@ -218,6 +228,10 @@ def run_backtest(
         pred_target = pred["prediction"].get("deaths_target")
         pred_gap = pred["prediction"].get("deaths_gap")
         pred_time = pred["prediction"]["total_time_minutes"]
+        top_sum += int(pred_top)
+        talisman_sum += int(pred["prediction"]["total_talismans"])
+        if pred_time is not None:
+            time_sum += float(pred_time)
         if pred_deaths is not None:
             deaths_sum += float(pred_deaths)
         if pred_gap is not None and abs(float(pred_gap)) <= 1e-9:
@@ -275,6 +289,9 @@ def run_backtest(
             "attempt_accuracy": None,
             "attempt_layers_compared": 0,
             "time_mae_minutes": None,
+            "avg_top_layer": None,
+            "avg_total_talismans": None,
+            "avg_total_time_minutes": None,
             "avg_failures_used": None,
             "deaths_target_hit_rate": None,
             "timeout_rate": None,
@@ -295,6 +312,9 @@ def run_backtest(
             "attempt_accuracy": round(attempt_correct / attempt_compared, 4) if attempt_compared else None,
             "attempt_layers_compared": attempt_compared,
             "time_mae_minutes": round(time_abs_error / time_compared, 3) if time_compared else None,
+            "avg_top_layer": round(top_sum / folds, 2),
+            "avg_total_talismans": round(talisman_sum / folds, 2),
+            "avg_total_time_minutes": round(time_sum / folds, 2),
             "avg_failures_used": round(deaths_sum / folds, 3),
             "deaths_target_hit_rate": round(deaths_target_hits / folds, 4),
             "timeout_rate": round(timeout_count / folds, 4),
@@ -320,6 +340,8 @@ def run_backtest(
         "skipped": skipped,
         "notes": notes,
         "objective": objective,
+        "reserve_mode": reserve_mode,
+        "high_layer_start": int(cfg.get("high_layer_start") or 60),
         "high_cost_mode": high_cost_mode,
         "level_scheme": attributes.level_scheme(tier_config),
         "sample_level_counts": dict(sorted(level_counts.items())),
@@ -392,6 +414,73 @@ def compare_objectives(
             "legacy": old["metrics"],
         },
         "fold_details": folds,
+    }
+
+
+def compare_time_models(
+    db: Session,
+    high_cost_mode: str | None = None,
+    tier_config_override: dict | None = None,
+    samples_pool_override: list[dict] | None = None,
+) -> dict:
+    """同一批 fold 对比三种时间模型。
+
+    A：high_layer_start=56，预留压缩可用时长（接近旧行为）
+    B：high_layer_start=60，预留压缩可用时长（本次默认）
+    C：high_layer_start=60，预留只做最后进场校验，不压缩可用时长
+    """
+    base = forecast_settings_service.get_settings(db)
+    configs = {
+        "A_56": ({**base, "high_layer_start": 56}, "cap"),
+        "B_60": ({**base, "high_layer_start": 60}, "cap"),
+        "C_60_validate": ({**base, "high_layer_start": 60}, "validate_only"),
+    }
+    results = {
+        name: run_backtest(
+            db,
+            high_cost_mode=high_cost_mode,
+            tier_config_override=tier_config_override,
+            samples_pool_override=samples_pool_override,
+            settings_override=cfg,
+            reserve_mode=mode,
+        )
+        for name, (cfg, mode) in configs.items()
+    }
+    by_round = {
+        name: {d["round_id"]: d for d in result["details"]}
+        for name, result in results.items()
+    }
+    fold_details = []
+    for round_id, a in by_round["A_56"].items():
+        b = by_round["B_60"].get(round_id) or {}
+        c = by_round["C_60_validate"].get(round_id) or {}
+        fold_details.append({
+            "round_id": round_id,
+            "week_key": a.get("week_key"),
+            "seq": a.get("seq"),
+            "actual_top": a.get("actual_top_layer"),
+            "A_top": a.get("pred_top_layer"),
+            "B_top": b.get("pred_top_layer"),
+            "C_top": c.get("pred_top_layer"),
+            "A_deaths": a.get("pred_deaths_used"),
+            "B_deaths": b.get("pred_deaths_used"),
+            "C_deaths": c.get("pred_deaths_used"),
+            "A_talismans": a.get("pred_total_talismans"),
+            "B_talismans": b.get("pred_total_talismans"),
+            "C_talismans": c.get("pred_total_talismans"),
+            "A_time": a.get("pred_time_minutes"),
+            "B_time": b.get("pred_time_minutes"),
+            "C_time": c.get("pred_time_minutes"),
+        })
+    return {
+        "folds": {name: result["folds"] for name, result in results.items()},
+        "configs": {
+            "A_56": {"high_layer_start": 56, "reserve_mode": "cap"},
+            "B_60": {"high_layer_start": 60, "reserve_mode": "cap"},
+            "C_60_validate": {"high_layer_start": 60, "reserve_mode": "validate_only"},
+        },
+        "metrics": {name: result["metrics"] for name, result in results.items()},
+        "fold_details": fold_details,
     }
 
 

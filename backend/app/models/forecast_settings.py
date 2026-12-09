@@ -25,6 +25,7 @@ class ForecastSettings(Base):
     reserve_last_attempt_time: Mapped[float] = mapped_column(Float, nullable=False, default=2.5)
     low_layer_start: Mapped[int] = mapped_column(Integer, nullable=False, default=50)
     low_layer_minutes: Mapped[float] = mapped_column(Float, nullable=False, default=1.0)
+    high_layer_start: Mapped[int] = mapped_column(Integer, nullable=False, default=60)
     deep_layer_minutes: Mapped[float] = mapped_column(Float, nullable=False, default=2.5)
     multi_attempt_minutes: Mapped[float] = mapped_column(Float, nullable=False, default=5.0)
 

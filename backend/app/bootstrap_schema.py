@@ -27,6 +27,7 @@ _NEW_COLUMNS = {
     "forecast_settings": [
         ("target_deaths", "FLOAT NOT NULL DEFAULT 4"),
         ("reserve_last_attempt_time", "FLOAT NOT NULL DEFAULT 2.5"),
+        ("high_layer_start", "INT NOT NULL DEFAULT 60"),
         ("lock_enabled", "TINYINT(1) NOT NULL DEFAULT 1"),
         ("lock_weekday", "INT NOT NULL DEFAULT 4"),
         ("lock_hour", "INT NOT NULL DEFAULT 21"),

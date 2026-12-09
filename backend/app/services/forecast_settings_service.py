@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings as app_settings
 from app.models.forecast_settings import ForecastSettings, ForecastSettingsLog
 from app.services.talisman_forecast.constants import (
+    DEFAULT_HIGH_LAYER_START,
     DEFAULT_MAX_FAILURES,
     DEFAULT_PARTICIPANTS,
     DEFAULT_RESERVE_LAST_ATTEMPT_TIME,
@@ -37,6 +38,7 @@ DEFAULTS: dict = {
     "low_layer_start": int(LOW_LAYER_START),
     "low_layer_minutes": float(LOW_LAYER_MINUTES),
     "deep_layer_minutes": float(TIME_MINUTES[1.0]),
+    "high_layer_start": int(DEFAULT_HIGH_LAYER_START),
     "multi_attempt_minutes": float(TIME_MINUTES[1.5]),
     "max_forecast_layer": int(FORECAST_MAX_LAYER),
     "high_cost_mode": (app_settings.HIGH_COST_MODE or "prefer_talisman"),
@@ -66,7 +68,8 @@ _NUMERIC_RULES = {
     "reserve_last_attempt_time": (float, 0, 1440, "最后进场预留时间（分钟）"),
     "low_layer_start": (int, 1, 100, "低层区间起点"),
     "low_layer_minutes": (float, 0, 60, "低层每层耗时"),
-    "deep_layer_minutes": (float, 0, 120, "深层单次耗时"),
+    "deep_layer_minutes": (float, 0, 120, "高层单次耗时"),
+    "high_layer_start": (int, int(app_settings.ABYSS_LAYER_MIN), int(app_settings.ABYSS_LAYER_MAX), "高层起点"),
     "multi_attempt_minutes": (float, 0, 240, "1.5/2 次耗时"),
     "max_forecast_layer": (int, int(app_settings.ABYSS_LAYER_MIN), int(app_settings.ABYSS_LAYER_MAX), "最高层上限"),
     "exclude_first_n_rounds": (int, 0, 50, "每赛季排除的前 N 轮"),

@@ -13,11 +13,13 @@ DEFAULT_MAX_FAILURES = 5
 # 目标：上限仍是 5 次，但希望用满 4 次、留 1 次不用
 DEFAULT_TARGET_DEATHS = 4
 
-# 时间模型：50-55 层每层 1 分钟；56 层起 1/1.5/2 次分别为 2.5/5/5 分钟
+# 时间模型：50 层起到高层起点之前，单次按普通低层耗时（1 分钟）；
+# 只有超过 high_layer_start（默认 60）的层，单次才按 2.5 分钟计。
 LOW_LAYER_START = 50
 LOW_LAYER_MINUTES = 1.0
 BASE_LOW_LAYER_MINUTES = (settings.ABYSS_LAYER_MIN - LOW_LAYER_START) * LOW_LAYER_MINUTES
 MAX_TOTAL_MINUTES = 60.0
+DEFAULT_HIGH_LAYER_START = 60
 
 # 次数 -> 耗时（分钟）/ 额外失败次数
 TIME_MINUTES = {1.0: 2.5, 1.5: 5.0, 2.0: 5.0}
@@ -69,6 +71,27 @@ def time_minutes_map(
 ) -> dict[float, float]:
     """次数 -> 耗时（分钟），1.5/2 次共用 multi_minutes。"""
     return {1.0: float(deep_minutes), 1.5: float(multi_minutes), 2.0: float(multi_minutes)}
+
+
+def layer_time_minutes_map(
+    layer: int,
+    high_layer_start: int = DEFAULT_HIGH_LAYER_START,
+    high_layer_minutes: float = TIME_MINUTES[1.0],
+    multi_minutes: float = TIME_MINUTES[1.5],
+    low_minutes: float = LOW_LAYER_MINUTES,
+) -> dict[float, float]:
+    """按层返回次数 -> 耗时。
+
+    只有「超过 high_layer_start」的层，1 次才按 high_layer_minutes（2.5 分钟）；
+    high_layer_start 及以下（如 56–60 层）1 次仍按普通单层耗时 low_minutes。
+    1.5 / 2 次仍共用 multi_minutes，不受该阈值影响。
+    """
+    single = (
+        float(high_layer_minutes)
+        if int(layer) > int(high_layer_start)
+        else float(low_minutes)
+    )
+    return {1.0: single, 1.5: float(multi_minutes), 2.0: float(multi_minutes)}
 
 
 def top2_to_top1_threshold(rules: dict | None = None) -> int | None:

@@ -15,6 +15,7 @@ from app.models.talisman_forecast import TalismanForecast
 from app.services import attribute_config_service, forecast_settings_service, layer_config_service
 from app.services.talisman_forecast import attributes, boss_matcher, sample_selection
 from app.services.talisman_forecast.constants import (
+    DEFAULT_HIGH_LAYER_START,
     DEFAULT_MAX_FAILURES,
     DEFAULT_PARTICIPANTS,
     DEFAULT_RESERVE_LAST_ATTEMPT_TIME,
@@ -24,6 +25,7 @@ from app.services.talisman_forecast.constants import (
     RULE_VERSION,
     base_low_layer_minutes as _base_low_layer_minutes,
     forecast_layers as _forecast_layers,
+    layer_time_minutes_map as _layer_time_minutes_map,
     time_minutes_map as _time_minutes_map,
 )
 from app.services.talisman_forecast.d1_reverse import (
@@ -172,6 +174,7 @@ def compute_forecast(
     created_by: str | None = None,
     tier_config_override: dict | None = None,
     objective: str = "deaths_target",
+    reserve_mode: str = "cap",
 ) -> dict:
     cfg = settings_override or forecast_settings_service.get_settings(db)
     high_cost_mode = (
@@ -182,6 +185,9 @@ def compute_forecast(
     objective = (objective or "deaths_target").strip().lower()
     if objective not in {"deaths_target", "legacy"}:
         raise ValueError("objective 只能是 deaths_target 或 legacy")
+    reserve_mode = (reserve_mode or "cap").strip().lower()
+    if reserve_mode not in {"cap", "validate_only"}:
+        raise ValueError("reserve_mode 只能是 cap 或 validate_only")
 
     participants = int(participants) if participants is not None else DEFAULT_PARTICIPANTS
     talismans_per_person = (
@@ -191,6 +197,7 @@ def compute_forecast(
     max_forecast_layer = int(cfg["max_forecast_layer"])
     forecast_layers = _forecast_layers(max_forecast_layer)
     time_settings = _time_minutes_map(cfg["deep_layer_minutes"], cfg["multi_attempt_minutes"])
+    high_layer_start = int(cfg.get("high_layer_start", DEFAULT_HIGH_LAYER_START))
     base_minutes = _base_low_layer_minutes(cfg["low_layer_start"], cfg["low_layer_minutes"])
     max_total_minutes = float(cfg["max_total_minutes"])
     target_deaths = float(cfg.get("target_deaths", DEFAULT_TARGET_DEATHS))
@@ -371,9 +378,17 @@ def compute_forecast(
         d_high = float(est.get("d1_high") or 0)
         if est.get("high_cost"):
             d_mid = d_low
+        # 只有超过 high_layer_start 的层，单次才按 2.5 分钟计
+        layer_times = _layer_time_minutes_map(
+            layer,
+            high_layer_start=high_layer_start,
+            high_layer_minutes=time_settings[1.0],
+            multi_minutes=time_settings[1.5],
+            low_minutes=float(cfg["low_layer_minutes"]),
+        )
         for scenario, value in (("low", d_low), ("mid", d_mid), ("high", d_high)):
             scenario_options[scenario][layer] = (
-                layer_option_rows(H, T, value, N, time_minutes=time_settings) if H > 0 else []
+                layer_option_rows(H, T, value, N, time_minutes=layer_times) if H > 0 else []
             )
 
     prefer_single_layers = (
@@ -391,6 +406,7 @@ def compute_forecast(
             prefer_single_layers=prefer_single_layers,
             target_deaths=objective_target,
             reserve_minutes=objective_reserve,
+            reserve_mode=reserve_mode,
         )
         for scenario, opts in scenario_options.items()
     }
@@ -423,6 +439,16 @@ def compute_forecast(
                 f"为达到第 {point_top} 层已用满 {max_failures:g} 次失败"
                 f"（目标 {target_now:g} 次），没有保留失败余量"
             )
+    if (
+        reserve_mode == "validate_only"
+        and objective_reserve > 0
+        and float(mid_sol["total_time_minutes"]) + objective_reserve
+        > max_total_minutes + 1e-9
+    ):
+        warnings.append(
+            f"方案耗时 {mid_sol['total_time_minutes']:g} 分钟，加上最后进场预留 "
+            f"{objective_reserve:g} 分钟后超过总时长上限 {max_total_minutes:g} 分钟"
+        )
 
     plan_rows = []
     for layer in forecast_layers:
@@ -494,10 +520,15 @@ def compute_forecast(
         row["deaths_target"] = objective_target
         row["deaths_gap"] = round(abs(cumulative_deaths - objective_target), 2)
 
+    fallback_time_cap = (
+        max_total_minutes - objective_reserve
+        if reserve_mode == "cap"
+        else max_total_minutes
+    )
     _mark_fallbacks(
         plan_rows,
         N,
-        max_total_minutes - objective_reserve,
+        fallback_time_cap,
         base_minutes,
         high_cost_mode,
     )
@@ -590,6 +621,7 @@ def compute_forecast(
             "target_deaths": objective_target,
             "max_deaths": max_failures,
             "reserve_last_attempt_time": objective_reserve,
+            "reserve_mode": reserve_mode,
         },
         "level_relaxation": {
             "window_default": int(tier_config.get("level_window_default") or 0),
@@ -619,6 +651,8 @@ def compute_forecast(
             "low_layer_start": int(cfg["low_layer_start"]),
             "low_layer_minutes": float(cfg["low_layer_minutes"]),
             "deep_layer_minutes": time_settings[1.0],
+            "high_layer_start": high_layer_start,
+            "high_layer_minutes": time_settings[1.0],
             "multi_attempt_minutes": time_settings[1.5],
             "exclude_first_n_rounds": first_n_excluded,
             "high_cost_mode": high_cost_mode,
@@ -630,7 +664,12 @@ def compute_forecast(
             "deaths_target": mid_sol.get("deaths_target"),
             "deaths_gap": mid_sol.get("deaths_gap"),
             "reserve_last_attempt_time": objective_reserve,
-            "time_available_for_plan": round(max_total_minutes - objective_reserve, 2),
+            "reserve_mode": reserve_mode,
+            "time_available_for_plan": round(
+                max_total_minutes
+                - (objective_reserve if reserve_mode == "cap" else 0.0),
+                2,
+            ),
             "time_used": mid_sol["total_time_minutes"],
             "time_remaining": round(max_total_minutes - float(mid_sol["total_time_minutes"]), 2),
             "time_remaining_after_reserve": round(
@@ -993,6 +1032,8 @@ def serialize_forecast_row(db: Session, row: TalismanForecast) -> dict:
         if budget.get("reserve_last_attempt_time") is not None
         else snap.get("reserve_last_attempt_time", DEFAULT_RESERVE_LAST_ATTEMPT_TIME)
     )
+    high_layer_start = int(budget.get("high_layer_start") or snap.get("high_layer_start") or 60)
+    reserve_mode = budget.get("reserve_mode") or "cap"
     total_budget = int(snap.get("weekly_talisman_budget") or 100)
     used_deaths = float(row.failures_used or 0)
     derived_budget = {
@@ -1006,6 +1047,8 @@ def serialize_forecast_row(db: Session, row: TalismanForecast) -> dict:
         "low_layer_start": low_start,
         "low_layer_minutes": low_minutes,
         "deep_layer_minutes": float(snap.get("deep_layer_minutes") or 2.5),
+        "high_layer_start": high_layer_start,
+        "high_layer_minutes": float(snap.get("deep_layer_minutes") or 2.5),
         "multi_attempt_minutes": float(snap.get("multi_attempt_minutes") or 5.0),
         "exclude_first_n_rounds": int(snap.get("exclude_first_n_rounds") or 3),
         "high_cost_mode": snap.get("high_cost_mode") or "prefer_talisman",
@@ -1017,7 +1060,10 @@ def serialize_forecast_row(db: Session, row: TalismanForecast) -> dict:
         "deaths_target": target_deaths,
         "deaths_gap": round(abs(used_deaths - target_deaths), 2),
         "reserve_last_attempt_time": reserve_minutes,
-        "time_available_for_plan": round(max_total_minutes - reserve_minutes, 2),
+        "reserve_mode": reserve_mode,
+        "time_available_for_plan": round(
+            max_total_minutes - (reserve_minutes if reserve_mode == "cap" else 0.0), 2
+        ),
         "time_used": row.total_time_minutes or 0,
         "time_remaining": round(max_total_minutes - float(row.total_time_minutes or 0), 2),
         "time_remaining_after_reserve": round(
