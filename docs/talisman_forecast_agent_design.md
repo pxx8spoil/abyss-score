@@ -1504,6 +1504,16 @@ Qwen 输出只允许：
 - 同一条建议只允许一个未决实例（`reflection_id + suggestion_type + target_key` 唯一），避免刷屏；
 - 未处理建议 2 周后 `expired`。
 
+## 16. 已实现的解释器扩展点（规则实现，未接模型）
+
+- 代码位置：`backend/app/services/talisman_forecast/interpreter.py`
+- 协议：`ForecastInterpreter.interpret(context)`，返回 `{status, provider, summary}`
+- 当前实现：`RuleInterpreter`，只生成结构化规则摘要，不调用任何外部服务
+- 选择入口：`get_interpreter(settings)`；配置项 `forecast_settings.llm_enabled` 默认关闭
+- 将来接入 Qwen：实现同一协议并在 `get_interpreter` 中按配置返回；数值推断与解释保持解耦
+- 推断记录同时写入 `llm_status`（`disabled` / `skipped`）与 `llm_summary`
+
+
 #### 唯一自动生效：EWMA 微调
 
 只允许调整已有的 EWMA 参数，且必须同时满足：
