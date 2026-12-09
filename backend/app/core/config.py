@@ -23,6 +23,13 @@ def _load_dotenv(path: Path) -> None:
 _load_dotenv(Path(__file__).resolve().parents[3] / ".env")
 
 
+def _env_bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in ("1", "true", "yes", "on")
+
+
 class Settings:
     DB_HOST: str = os.getenv("ABYSS_DB_HOST", "127.0.0.1")
     DB_PORT: int = int(os.getenv("ABYSS_DB_PORT", "3306"))
@@ -41,6 +48,9 @@ class Settings:
     # 深渊层数范围：0 表示未丢符，56..75 为深渊层（新增层时只改这里的上限）
     ABYSS_LAYER_MIN: int = int(os.getenv("ABYSS_LAYER_MIN", "56"))
     ABYSS_LAYER_MAX: int = int(os.getenv("ABYSS_LAYER_MAX", "75"))
+
+    # 启动时是否执行建表/补列；生产默认 false，上线前跑 python -m app.bootstrap_schema
+    AUTO_MIGRATE: bool = _env_bool("ABYSS_AUTO_MIGRATE", False)
 
     # 管理端鉴权：HMAC token 签名密钥与有效期（只从环境变量读）
     AUTH_SECRET: str = os.getenv("ABYSS_AUTH_SECRET", "")

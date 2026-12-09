@@ -195,14 +195,14 @@ python init_db.py
 alembic stamp head
 ```
 
-已有的旧数据库升级时，使用迁移命令而不是 `stamp`：
+已有库升级/补列时，执行幂等的初始化命令（只补缺，不重建）：
 
 ```powershell
 cd backend
-alembic upgrade head
+python -m app.bootstrap_schema
 ```
 
-> 后端启动时会为旧库自动补齐推断配置和锁定期相关列；全新库由 `create_all` 直接建全。
+> 后端启动默认不执行任何 DDL。旧库上线前请先跑上面的初始化命令；本地开发若想启动时自动补齐，可设置 `ABYSS_AUTO_MIGRATE=true`，启动时会先获取 MySQL 咨询锁 `abyss_schema`，拿不到锁就跳过并打日志。
 
 启动 API 服务：
 
@@ -249,6 +249,9 @@ ABYSS_AUTH_SECRET=<long-random-secret>
 # token 有效期（秒），默认 12 小时
 ABYSS_TOKEN_TTL_SECONDS=43200
 
+# 启动时是否执行建表/补列，生产保持 false
+ABYSS_AUTO_MIGRATE=false
+
 # 高消耗层策略：prefer_talisman | prefer_attempts
 ABYSS_HIGH_COST_MODE=prefer_talisman
 
@@ -261,6 +264,7 @@ QWEN_API_KEY=<your-api-key>
 
 - `ABYSS_BOTTOM_N`：后 N 名预警，默认 `15`
 - `ABYSS_LAYER_MIN` / `ABYSS_LAYER_MAX`：深渊层范围，默认 `56` / `75`
+- `ABYSS_AUTO_MIGRATE`：启动时是否执行表结构初始化，默认 `false`；生产请用一次性命令
 
 > 锁定期不是环境变量，配置保存在 `forecast_settings` 表，可在规则配置页修改。
 >
@@ -327,24 +331,18 @@ sudo systemctl reload nginx
 
 ### 8.3 systemd
 
-创建 `/etc/systemd/system/abyss-score.service`：
+仓库提供示例单元 `deploy/abyss-score.service`，复制到 `/etc/systemd/system/abyss-score.service` 并按实际用户/路径修改：
 
 ```ini
-[Unit]
-Description=abyss-score backend
-After=network.target mysql.service
-
 [Service]
-Type=simple
 User=<service-user>
 WorkingDirectory=/opt/abyss_score/backend
 EnvironmentFile=/opt/abyss_score/.env
+# 服务启动前执行一次幂等的表结构初始化，失败则本次启动失败
+ExecStartPre=/opt/abyss_score/backend/.venv/bin/python -m app.bootstrap_schema
 ExecStart=/opt/abyss_score/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
 Restart=always
 RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
 ```
 
 ```bash
@@ -352,6 +350,19 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now abyss-score
 sudo systemctl status abyss-score
 ```
+
+> `ABYSS_AUTO_MIGRATE` 生产保持 `false`。`ExecStartPre` 会在每次服务启动前执行一次初始化命令，执行完即退出；多 worker 启动时不会再出现并发建表/补列冲突。
+
+### 8.4 上线与升级顺序
+
+每次上线拉代码后，按以下顺序操作：
+
+1. 拉取代码并安装依赖、构建前端；
+2. 执行一次表结构初始化：`cd /opt/abyss_score/backend && .venv/bin/python -m app.bootstrap_schema`；
+3. 重启后端服务：`sudo systemctl restart abyss-score`；
+4. 检查 `/health` 与 `systemctl status abyss-score`。
+
+`app.bootstrap_schema` 是幂等的，只补缺表/列/索引，不删除、不重建已有结构；重复执行不会报 1050/1060。
 
 > `.env` 需要包含 `ABYSS_ADMIN_PASSWORD` 和 `ABYSS_AUTH_SECRET`；前者用于登录校验，后者用于 token 签名。生产环境建议在 nginx 层启用 HTTPS，避免 Bearer token 明文传输。
 

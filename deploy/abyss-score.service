@@ -1,0 +1,17 @@
+[Unit]
+Description=abyss-score backend
+After=network.target mysql.service
+
+[Service]
+Type=simple
+User=<service-user>
+WorkingDirectory=/opt/abyss_score/backend
+EnvironmentFile=/opt/abyss_score/.env
+# 上线拉代码后先做一次幂等的表结构初始化；失败则服务不启动
+ExecStartPre=/opt/abyss_score/backend/.venv/bin/python -m app.bootstrap_schema
+ExecStart=/opt/abyss_score/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
