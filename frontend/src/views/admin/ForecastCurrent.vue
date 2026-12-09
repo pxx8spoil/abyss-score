@@ -28,7 +28,13 @@
         />
         <el-checkbox v-model="saveAttribute" :disabled="roundEnded">同时更新本周属性</el-checkbox>
         <span v-if="roundEnded" class="tip">该轮已结束，属性只读</span>
-        <el-button type="primary" :loading="running" :disabled="locked || previewOverflow" @click="runForecast">推断</el-button>
+        <el-button
+          type="primary"
+          :loading="running"
+          :disabled="locked || previewOverflow || !attributeInput.trim()"
+          @click="runForecast"
+        >推断</el-button>
+        <span v-if="!attributeInput.trim()" class="tip">请先填写本周属性</span>
         <span v-if="locked && lock" class="tip">锁定至 {{ formatTime(lock.unlock_at) }} 解锁</span>
       </div>
       <div v-if="preview" class="attr-preview">
@@ -60,6 +66,16 @@
         </span>
         <span v-if="preview.overflow" class="warn-text">{{ preview.overflow_message }}，无法提交</span>
       </div>
+
+      <el-alert
+        v-if="attributeMissing"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="block"
+        title="请先填写本周属性"
+        :description="data?.message || '本周轮次属性为空，填写后再点击推断。'"
+      />
 
       <el-alert
         v-if="round && round.is_current_week === false"
@@ -283,6 +299,7 @@ const attributeDirty = computed(() => attributeInput.value.trim() !== savedAttri
 const lastRun = computed(() => formatTime(forecast.value?.last_run_at))
 const locked = computed(() => !!data.value?.locked)
 const roundEnded = computed(() => !!round.value?.ended)
+const attributeMissing = computed(() => data.value?.reason === 'attribute_missing')
 const lock = computed(() => data.value?.lock || null)
 const lockMessage = computed(() => lock.value?.message || '本周已结束，等待真实数据比对')
 const recomputed = computed(() => !!data.value?.recomputed)

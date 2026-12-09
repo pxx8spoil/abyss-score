@@ -1019,6 +1019,19 @@ def get_current_forecast(db: Session, round_id: int | None = None) -> dict:
     }
     cfg = forecast_settings_service.get_settings(db)
     lock = forecast_lock_status(db, rnd, cfg)
+    if not (rnd.element or rnd.attribute_canonical or "").strip():
+        return {
+            "round": round_info,
+            "generated": False,
+            "locked": lock["locked"],
+            "lock": lock,
+            "forecast": None,
+            "recomputed": False,
+            "recomputed_note": None,
+            "source_record_id": None,
+            "reason": "attribute_missing",
+            "message": "本周属性为空，请先填写本周属性后再推断（例如：雷+水+风）",
+        }
     row = latest_forecast_row(db, rnd.id)
     if row is not None:
         stale = not row.settings_snapshot and not (row.plan_json or {}).get("settings")
@@ -1082,6 +1095,8 @@ def get_current_layers(db: Session, round_id: int | None = None) -> dict:
         "recomputed": payload.get("recomputed", False),
         "recomputed_note": payload.get("recomputed_note"),
         "source_record_id": payload.get("source_record_id"),
+        "reason": payload.get("reason"),
+        "message": payload.get("message"),
         "settings": forecast.get("settings") or forecast_settings_service.get_settings(db),
         "budget": forecast.get("budget") or {},
         "last_run_at": forecast.get("last_run_at"),
@@ -1107,15 +1122,18 @@ def run_forecast(
     if lock["locked"]:
         raise ForecastLockedError(lock["message"])
     attribute = None
+    missing_message = "本周属性为空，请输入本周属性后再推断（例如：雷+水+风）"
     if attribute_raw is not None:
         attribute = str(attribute_raw).strip()
         if not attribute:
-            raise ValueError("请输入本周属性，例如：雷+水+风")
+            raise ValueError(missing_message)
         info = attributes.normalize_attribute(
             attribute, cfg, tier=attribute_config_service.get_config(db)
         )
         if info.get("overflow"):
             raise ValueError(info.get("overflow_message") or "属性数量超出上限 3 个")
+    elif not (rnd.element or rnd.attribute_canonical or "").strip():
+        raise ValueError(missing_message)
     if attribute and save_attribute:
         if round_id is None:
             raise ValueError("回写属性必须指定当前轮次 round_id")
