@@ -64,27 +64,60 @@ def record_audit(
     changes: list[dict],
     operator: str | None,
     source_ip: str | None,
+    request_summary: Any = None,
 ) -> int:
-    """把一次历史编辑按字段写入审计日志；返回写入条数。"""
+    """把一次历史编辑按字段写入审计日志；返回写入条数。
+
+    历史编辑请求即使没有任何字段变化，也必须留痕：
+    写一条 field=request 的记录，old_value == new_value，并标记 no_change=true。
+    action 统一为 historical_edit，具体来源由 field 区分。
+    """
     now = datetime.now()
     written = 0
     for change in changes or []:
         field = str(change.get("field") or "")[:64]
         if not field:
             continue
+        old_safe = _json_safe(change.get("old"))
+        new_safe = _json_safe(change.get("new"))
+        no_change = bool(change.get("no_change")) or old_safe == new_safe
         db.add(RoundEditAuditLog(
             round_id=rnd.id,
             season_id=rnd.season_id,
             week_key=rnd.week_key,
-            action=str(action or "")[:32] or "edit",
+            action=str(action or "historical_edit")[:32],
             field=field,
-            old_value=_json_safe(change.get("old")),
-            new_value=_json_safe(change.get("new")),
+            old_value=old_safe,
+            new_value=new_safe,
+            no_change=no_change,
             operator=(operator or "admin")[:64],
             source_ip=(source_ip or "")[:64],
             changed_at=now,
         ))
         written += 1
+
+    if written == 0:
+        summary = _json_safe(request_summary)
+        if summary is None:
+            summary = {
+                "round_id": rnd.id,
+                "week_key": rnd.week_key,
+                "note": "no_field_changed",
+            }
+        db.add(RoundEditAuditLog(
+            round_id=rnd.id,
+            season_id=rnd.season_id,
+            week_key=rnd.week_key,
+            action=str(action or "historical_edit")[:32],
+            field="request",
+            old_value=summary,
+            new_value=summary,
+            no_change=True,
+            operator=(operator or "admin")[:64],
+            source_ip=(source_ip or "")[:64],
+            changed_at=now,
+        ))
+        written = 1
     return written
 
 
@@ -273,11 +306,19 @@ def refresh_locked_snapshot(
     changes: list[dict],
     operator: str | None,
     source_ip: str | None,
+    request_summary: Any = None,
 ) -> None:
-    """历史轮次编辑完成后：写审计 + 刷新快照，保持锁定。"""
+    """历史轮次编辑完成后：写审计 + 刷新快照，保持锁定。
+
+    action 仅用于快照 settlement.reason 标记来源；
+    审计日志的 action 统一写 historical_edit。
+    """
     if not is_locked(rnd):
         return
-    record_audit(db, rnd, action, changes, operator, source_ip)
+    record_audit(
+        db, rnd, "historical_edit", changes, operator, source_ip,
+        request_summary=request_summary,
+    )
     settle_round(
         db,
         rnd.id,

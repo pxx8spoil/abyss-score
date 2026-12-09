@@ -222,6 +222,7 @@ def save_round_configs(
     inserted = 0
     updated = 0
     changes_by_round: dict[int, list[dict]] = {}
+    request_by_round: dict[int, dict[str, dict]] = {}
 
     for rnd in rounds:
         for cfg in valid_layers:
@@ -253,19 +254,17 @@ def save_round_configs(
                 updated += 1
             ops += 1
 
-            if old != {
+            new = {
                 "boss_hp": cfg["boss_hp"],
                 "damage_ratio": cfg["damage_ratio"],
                 "talisman_damage": cfg["talisman_damage"],
-            }:
+            }
+            request_by_round.setdefault(rnd.id, {})[str(layer)] = new
+            if old != new:
                 changes_by_round.setdefault(rnd.id, []).append({
                     "field": f"layer{layer}.boss_hp/damage_ratio",
                     "old": old,
-                    "new": {
-                        "boss_hp": cfg["boss_hp"],
-                        "damage_ratio": cfg["damage_ratio"],
-                        "talisman_damage": cfg["talisman_damage"],
-                    },
+                    "new": new,
                 })
 
     if ops != expected_ops:
@@ -275,9 +274,10 @@ def save_round_configs(
     if locked_rounds:
         for rnd in locked_rounds:
             round_snapshot_service.record_audit(
-                db, rnd, "layer_config",
+                db, rnd, "historical_edit",
                 changes_by_round.get(rnd.id, []),
                 operator, source_ip,
+                request_summary={"layers": request_by_round.get(rnd.id, {})},
             )
 
     db.commit()

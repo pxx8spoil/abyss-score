@@ -94,6 +94,7 @@ def submit_losses(
 
     upserted = 0
     skipped: list[dict] = []
+    request_map: dict[int, int] = {}
     for it in items:
         uid = int(it["uid"])
         lost = int(it.get("lost_layer", 0))
@@ -121,6 +122,7 @@ def submit_losses(
         else:
             tl.lost_layer = lost
             tl.submitted_by = submitted_by
+        request_map[uid] = lost
         upserted += 1
 
     db.commit()
@@ -142,7 +144,8 @@ def submit_losses(
                     "new": new_map.get(uid),
                 })
         round_snapshot_service.refresh_locked_snapshot(
-            db, rnd, "talisman_loss", changes, submitted_by, source_ip
+            db, rnd, "talisman_loss", changes, submitted_by, source_ip,
+            request_summary={"items": request_map},
         )
 
     return {"round_id": round_id, "upserted": upserted, "skipped": skipped, "computed_results": computed}

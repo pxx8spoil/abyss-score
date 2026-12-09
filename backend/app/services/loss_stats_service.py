@@ -159,6 +159,7 @@ def save_round_info(
     locked = round_snapshot_service.is_locked(rnd)
 
     changes: list[dict] = []
+    request_layers: dict[str, dict] = {}
     if (rnd.element or None) != (element or None):
         changes.append({"field": "element", "old": rnd.element, "new": element})
     rnd.element = element
@@ -190,6 +191,7 @@ def save_round_info(
             "times": info.times,
             "remaining_hp": info.remaining_hp,
         }
+        request_layers[str(layer)] = new
         if old != new:
             changes.append({"field": f"layer{layer}", "old": old, "new": new})
 
@@ -199,7 +201,8 @@ def save_round_info(
     match = apply_boss_matches(db, round_id)
     if locked:
         round_snapshot_service.refresh_locked_snapshot(
-            db, rnd, "round_info", changes, operator, source_ip
+            db, rnd, "round_info", changes, operator, source_ip,
+            request_summary={"element": element, "layers": request_layers},
         )
     else:
         db.commit()

@@ -29,6 +29,9 @@ _NEW_COLUMNS = {
         ("snapshot_at", "DATETIME NULL"),
         ("is_locked", "TINYINT(1) NOT NULL DEFAULT 0"),
     ],
+    "round_edit_audit_log": [
+        ("no_change", "TINYINT(1) NOT NULL DEFAULT 0"),
+    ],
     "forecast_settings": [
         ("target_deaths", "FLOAT NOT NULL DEFAULT 4"),
         ("reserve_last_attempt_time", "FLOAT NOT NULL DEFAULT 2.5"),
