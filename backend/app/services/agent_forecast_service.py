@@ -24,8 +24,14 @@ from app.core.config import settings as app_settings
 from app.core.database import SessionLocal
 from app.models.abyss_round import AbyssRound
 from app.models.agent_forecast import AgentForecast, AgentModelConfig, AgentPromptTemplate
+from app.models.round_layer_info import RoundLayerInfo
 from app.models.season import Season
-from app.services import attribute_config_service, forecast_settings_service, layer_config_service
+from app.services import (
+    attribute_config_service,
+    boss_roster_service,
+    forecast_settings_service,
+    layer_config_service,
+)
 from app.services.talisman_forecast import attributes
 from app.services.talisman_forecast.constants import (
     BASE_LOW_LAYER_MINUTES,
@@ -152,6 +158,26 @@ def _default_models() -> list[dict]:
     ]
 
 
+def boss_rules_prompt_section() -> str:
+    """v9 新增段落：Boss 名单使用说明 + 高消耗 Boss 折减规则。"""
+    stats_start = int(STATS_START_LAYER)
+    discount_pct = int(round(app_settings.agent_high_cost_discount * 100))
+    return f"""【Boss 名单与高消耗折减】
+1. 输入 JSON 的 boss_roster 给出本赛季 {stats_start} 层及以上每层的 Boss 名（layer / boss_name / boss_canonical / high_cost / source_week_key），并附 boss_roster_note 说明来源；某层没有录入名字时名单里不会出现，不要编造或猜测 Boss 名。
+2. layer_metrics 每层也带 boss_name / boss_canonical / high_cost；其中 high_cost 直接取自赛季 Boss 名单：
+   - high_cost=false：按 d1_full_team 推算次数与补符；
+   - high_cost=true：该层 Boss 被标记为高消耗，满员单次人均伤害已按低约 {discount_pct}% 折算为 d1_full_team_adjusted，必须使用折算后的伤害值（以及基于它算出的 attempts_estimate）推算次数与补符，并在该层 note 中标注“高消耗”。
+3. 高消耗标记以赛季 Boss 名单的 is_high_cost=true 且 high_cost_status=confirmed 为准；未命中的 Boss 不得自行当作高消耗。"""
+
+
+def append_boss_rules(system_prompt: str) -> str:
+    """在已有提示词末尾追加 v9 段落；已包含时不重复追加。"""
+    section = boss_rules_prompt_section()
+    if section in (system_prompt or ""):
+        return system_prompt
+    return (system_prompt or "").rstrip() + "\n\n" + section
+
+
 def default_system_prompt() -> str:
     stats_start = int(STATS_START_LAYER)
     abyss_min = int(app_settings.ABYSS_LAYER_MIN)
@@ -171,7 +197,7 @@ def default_system_prompt() -> str:
 9. 历史样本只保留 {stats_start} 层及以上的逐层数据；rule_engine_reference / rule_layer_plan 同样从 {stats_start} 层起，不得把 {stats_start} 层以下计入你的总符或 layers。
 
 【输入结构】
-你会收到一个 JSON，包含 target（本周轮次与属性）、rule_engine_reference（现有规则引擎结论，含逐层方案 layers）、rule_layer_plan（规则引擎逐层方案参考）、layer_metrics（系统算好的逐层数值）、historical_samples（按相关性挑选的历史周样本），可能包含 clipping_note 说明裁剪了什么。
+你会收到一个 JSON，包含 target（本周轮次与属性）、rule_engine_reference（现有规则引擎结论，含逐层方案 layers）、rule_layer_plan（规则引擎逐层方案参考）、layer_metrics（系统算好的逐层数值）、boss_roster（本赛季 {stats_start} 层及以上的 Boss 名单）、historical_samples（按相关性挑选的历史周样本），可能包含 boss_roster_note / clipping_note 说明数据来源与裁剪。
 
 【输出要求】
 先给 JSON 结论，理由写在 reason 字段里，不要展开推导过程，不要输出推理过程，不要解释。只输出一个严格 JSON 对象，不要 markdown、不要代码块、不要额外文字。字段必须齐全：
@@ -188,7 +214,9 @@ def default_system_prompt() -> str:
 要求：
 - 必须在规则引擎结果基础上做小幅调整；没有充分依据时保持接近规则结果。
 - 不得违反上述硬上限。
-- reason 指出主要参考了哪些历史周、为什么上调或下调。"""
+- reason 指出主要参考了哪些历史周、为什么上调或下调。
+
+{boss_rules_prompt_section()}"""
 
 
 def default_data_note() -> str:
@@ -210,7 +238,8 @@ def ensure_defaults(db: Session) -> None:
     - 内置模型 note 同步为最新的实测说明；
     - 内置提示词（updated_by=system）缺少 v4 前置约束时，自动生成 v4 版本；
     - 缺少「统一起始层（默认 60）」口径时，在现有最大版本之后新增版本（线上 v5 -> v6）；
-    - 时间口径回退为原口径时，在线上 v6 之后新增 v7；均不覆盖旧版本。
+    - 时间口径回退为原口径时，在线上 v6 之后新增 v7；
+    - 缺少 Boss 名单/高消耗说明时，在线上 v8 之后追加并发布 v9；均不覆盖旧版本。
     """
     existing = {
         m.model_id: m
@@ -260,28 +289,37 @@ def ensure_defaults(db: Session) -> None:
             missing_v4 = "不要展开推导过程" not in prompt_text
             missing_stats = f"统计与推断从 {int(STATS_START_LAYER)} 层起" not in prompt_text
             missing_time = f"低层固定 {low_fixed_minutes:g} 分钟" not in prompt_text
-            if missing_v4 or missing_stats or missing_time:
+            missing_boss_rules = "【Boss 名单与高消耗折减】" not in prompt_text
+            if missing_v4 or missing_stats or missing_time or missing_boss_rules:
                 max_version = (
                     db.query(AgentPromptTemplate)
                     .order_by(AgentPromptTemplate.version.desc())
                     .first()
                 )
                 # 缺 v4 前置约束时最低发布 v4；缺本季起始层口径时在线上 v5 后发布 v6；
-                # 仅时间口径回退时在线上 v6 后发布 v7。
+                # 仅时间口径回退时在线上 v6 后发布 v7；
+                # 仅缺 Boss 名单/高消耗说明时，在线上 v8 基础上追加并发布 v9。
                 if missing_v4:
                     floor = 3
                 elif missing_stats:
                     floor = 5
-                else:
+                elif missing_time:
                     floor = 6
+                else:
+                    floor = 8
                 next_version = max(max_version.version if max_version else 0, floor) + 1
+                if missing_v4 or missing_stats or missing_time:
+                    next_prompt = default_system_prompt()
+                else:
+                    # v9 只追加新段落，保留线上 v8 的原始内容。
+                    next_prompt = append_boss_rules(prompt_text)
                 db.query(AgentPromptTemplate).filter(
                     AgentPromptTemplate.is_active == True  # noqa: E712
                 ).update({AgentPromptTemplate.is_active: False})
                 db.add(
                     AgentPromptTemplate(
                         version=next_version,
-                        system_prompt=default_system_prompt(),
+                        system_prompt=next_prompt,
                         data_note=default_data_note(),
                         is_active=True,
                         updated_by="system",
@@ -582,18 +620,36 @@ def _attempts_plan(raw: float | None) -> str | None:
     return "2次"
 
 
+def _adjusted_d1_full_team(value, high_cost: bool, discount: float):
+    """高消耗层按折扣折算满员单次伤害；非高消耗保持原值。"""
+    if value is None:
+        return None
+    number = float(value)
+    if high_cost:
+        number *= 1 - float(discount)
+    return round(number, 2)
+
+
 def _build_layer_metrics(
     db: Session,
     round_id: int,
     canonical: str | None,
     samples: list[dict],
+    boss_roster: list[dict] | None = None,
 ) -> tuple[list[dict], dict]:
     """把目标轮每层的 Boss 血量、符伤害、满员 D1 预先算好，供模型直接使用。
 
     D1 优先取目标轮实测（reverse_round_samples 的 d1_mid，已按 100 人归一）；
     缺失时用同属性历史周同层 d1_mid 的中位数补，最后回退到全部历史周中位数。
+    高消耗层按赛季 Boss 名单的标记，把 D1 折减后再算 attempts_estimate。
     """
     configs = layer_config_service.get_effective_configs(db, round_id)
+    roster_by_layer = {
+        int(item["layer"]): item
+        for item in (boss_roster or [])
+        if item.get("layer") is not None
+    }
+    high_cost_discount = float(app_settings.agent_high_cost_discount)
     target_samples = [s for s in samples if int(s["round_id"]) == round_id]
     target_by_layer = {int(s["layer"]): s for s in target_samples}
     same_attr = [
@@ -656,15 +712,25 @@ def _build_layer_metrics(
             else:
                 missing_d1 += 1
 
+        roster_item = roster_by_layer.get(layer) or {}
+        high_cost = bool(roster_item.get("high_cost"))
+        d1_adjusted = _adjusted_d1_full_team(
+            d1_full_team, high_cost, high_cost_discount
+        )
         attempts_raw = None
-        if boss_hp and d1_full_team and d1_full_team > 0:
-            attempts_raw = round(boss_hp / d1_full_team, 2)
+        if boss_hp and d1_adjusted and d1_adjusted > 0:
+            attempts_raw = round(boss_hp / d1_adjusted, 2)
         metrics.append(
             {
                 "layer": layer,
+                "boss_name": roster_item.get("boss_name"),
+                "boss_canonical": roster_item.get("boss_canonical"),
+                "high_cost": high_cost,
+                "high_cost_status": roster_item.get("high_cost_status"),
                 "boss_hp": boss_hp,
                 "talisman_damage": talisman_damage,
                 "d1_full_team": round(d1_full_team, 2) if d1_full_team else None,
+                "d1_full_team_adjusted": d1_adjusted,
                 "d1_source": d1_source,
                 "attempts_estimate": attempts_raw,
                 "attempts_plan": _attempts_plan(attempts_raw),
@@ -677,6 +743,8 @@ def _build_layer_metrics(
         "missing_config_layers": missing_config,
         "missing_d1_layers": missing_d1,
         "measured_layers": sum(1 for item in metrics if item["d1_source"] == "measured"),
+        "high_cost_layers": [item["layer"] for item in metrics if item["high_cost"]],
+        "high_cost_discount": high_cost_discount,
     }
     return metrics, summary
 
@@ -1261,6 +1329,8 @@ def _task_payload(db: Session, row: AgentForecast | None) -> dict | None:
         "historical_samples": context.get("historical_samples") or [],
         "layer_metrics": context.get("layer_metrics") or [],
         "layer_metrics_summary": context.get("layer_metrics_summary") or {},
+        "boss_roster": context.get("boss_roster") or [],
+        "boss_roster_note": context.get("boss_roster_note"),
     }
 
 
@@ -1342,8 +1412,12 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
         weekly, clipping_note = _weekly_samples(
             db, rnd.id, ctx["canonical"], ctx["level"], samples=all_samples
         )
+        roster_data = boss_roster_service.season_roster_by_layer(
+            db, rnd.season_id, int(STATS_START_LAYER)
+        )
+        boss_roster = roster_data["roster"]
         layer_metrics, layer_metrics_summary = _build_layer_metrics(
-            db, rnd.id, ctx["canonical"], all_samples
+            db, rnd.id, ctx["canonical"], all_samples, boss_roster=boss_roster
         )
         payload = {
             "target": _round_target(db, rnd, ctx["attribute"], ctx["canonical"], ctx["level"]),
@@ -1351,6 +1425,8 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
             "rule_layer_plan": rule.get("layers") or [],
             "layer_metrics": layer_metrics,
             "layer_metrics_summary": layer_metrics_summary,
+            "boss_roster": boss_roster,
+            "boss_roster_note": roster_data["source_note"],
             "historical_samples": weekly,
             "clipping_note": clipping_note,
         }

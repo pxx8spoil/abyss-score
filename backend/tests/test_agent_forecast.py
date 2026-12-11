@@ -32,6 +32,35 @@ def test_forecast_layers_start_at_stats_start():
     assert layers[-1] == forecast_constants.FORECAST_MAX_LAYER
 
 
+def test_high_cost_d1_adjustment():
+    """高消耗层 D1 按配置折扣折算，非高消耗保持原值。"""
+    assert svc._adjusted_d1_full_team(1000, False, 0.3) == 1000.0
+    assert svc._adjusted_d1_full_team(1000, True, 0.3) == 700.0
+    assert svc._adjusted_d1_full_team(None, True, 0.3) is None
+
+
+def test_boss_rules_prompt_section_and_v9_append():
+    """v9 段落说明已有高消耗字段，且追加时不改动原提示词。"""
+    section = svc.boss_rules_prompt_section()
+    assert "【Boss 名单与高消耗折减】" in section
+    assert "high_cost" in section
+    assert "d1_full_team_adjusted" in section
+    assert "is_high_cost" in section
+    assert "high_cost_status" in section
+
+    original = "v8 原始提示词内容"
+    merged = svc.append_boss_rules(original)
+    assert merged.startswith(original)
+    assert section in merged
+    assert svc.append_boss_rules(merged) == merged
+
+
+def test_default_prompt_contains_boss_rules():
+    prompt = svc.default_system_prompt()
+    assert "【Boss 名单与高消耗折减】" in prompt
+    assert "boss_roster" in prompt
+
+
 @pytest.fixture()
 def db():
     session = SessionLocal()

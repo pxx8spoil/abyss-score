@@ -52,12 +52,22 @@ class Settings:
     # 统计与推断的统一起始层：此层以下不再展示、不再参与合计，也不喂给 Agent。
     ABYSS_STATS_START_LAYER: int = int(os.getenv("ABYSS_STATS_START_LAYER", "60"))
 
+    # 高消耗 Boss 满员单次伤害折减比例（0.3 = 降低 30%）
+    ABYSS_AGENT_HIGH_COST_DISCOUNT: float = float(
+        os.getenv("ABYSS_AGENT_HIGH_COST_DISCOUNT", "0.3")
+    )
+
     # 启动时是否执行建表/补列；生产默认 false，上线前跑 python -m app.bootstrap_schema
     AUTO_MIGRATE: bool = _env_bool("ABYSS_AUTO_MIGRATE", False)
 
     # 管理端鉴权：HMAC token 签名密钥与有效期（只从环境变量读）
     AUTH_SECRET: str = os.getenv("ABYSS_AUTH_SECRET", "")
     TOKEN_TTL_SECONDS: int = int(os.getenv("ABYSS_TOKEN_TTL_SECONDS", "43200"))
+
+    @property
+    def agent_high_cost_discount(self) -> float:
+        """折减比例限制在 0–0.95，避免配置错误导致伤害为 0 或负数。"""
+        return min(max(float(self.ABYSS_AGENT_HIGH_COST_DISCOUNT), 0.0), 0.95)
 
     @property
     def database_url(self) -> str:

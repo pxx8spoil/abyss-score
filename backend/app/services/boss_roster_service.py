@@ -486,6 +486,105 @@ def merge_bosses(
     }
 
 
+def high_cost_marker_lookup(db: Session, season_id: int) -> dict[str, dict]:
+    """本赛季已确认名单的归一化名称 -> 高消耗标记。
+
+    只读取 season_boss 中 status=confirmed、is_active=true 的行；
+    高消耗生效条件与规则引擎一致：is_high_cost=true 且 high_cost_status=confirmed。
+    别名行会归一到其 alias_of 指向的规范行。
+    """
+    rows = (
+        db.query(SeasonBoss)
+        .filter(
+            SeasonBoss.season_id == int(season_id),
+            SeasonBoss.status == "confirmed",
+            SeasonBoss.is_active == True,  # noqa: E712
+        )
+        .all()
+    )
+    by_name = {row.canonical_name: row for row in rows}
+    lookup: dict[str, dict] = {}
+    for row in rows:
+        parent = by_name.get(row.alias_of) if row.alias_of else None
+        parent_high = bool(
+            parent and parent.is_high_cost and parent.high_cost_status == "confirmed"
+        )
+        effective_high = bool(
+            (row.is_high_cost and row.high_cost_status == "confirmed") or parent_high
+        )
+        meta = {
+            "canonical_name": row.alias_of or row.canonical_name,
+            "is_high_cost": bool(row.is_high_cost),
+            "high_cost_status": row.high_cost_status,
+            "high_cost": effective_high,
+        }
+        names = [row.canonical_name] + _as_aliases(row.aliases_json)
+        for name in names:
+            key = normalize_name(name)
+            if key:
+                lookup[key] = meta
+    return lookup
+
+
+def season_roster_by_layer(db: Session, season_id: int, min_layer: int) -> dict:
+    """本赛季 min_layer 及以上、每层最近一次录入的 Boss 名与高消耗标记。
+
+    数据来源：round_layer_info.boss_name（原始名）+ season_boss 的已确认高消耗标记。
+    同一层优先取最近轮次；最近轮次该层为空时回退到更早轮次。不生成/猜测任何名字。
+    """
+    rows = (
+        db.query(RoundLayerInfo, AbyssRound)
+        .join(AbyssRound, AbyssRound.id == RoundLayerInfo.round_id)
+        .filter(
+            AbyssRound.season_id == int(season_id),
+            RoundLayerInfo.layer >= int(min_layer),
+        )
+        .order_by(
+            AbyssRound.round_date.desc(),
+            AbyssRound.id.desc(),
+            RoundLayerInfo.layer.asc(),
+        )
+        .all()
+    )
+    markers = high_cost_marker_lookup(db, season_id)
+    by_layer: dict[int, dict] = {}
+    for info, rnd in rows:
+        raw = (info.boss_name or "").strip()
+        layer = int(info.layer)
+        if not raw or layer in by_layer:
+            continue
+        canonical = canonical_season_boss_name(raw)
+        meta = (
+            markers.get(normalize_name(raw))
+            or markers.get(normalize_name(canonical))
+            or {}
+        )
+        by_layer[layer] = {
+            "layer": layer,
+            "boss_name": raw,
+            "boss_canonical": meta.get("canonical_name") or canonical or None,
+            "is_high_cost": bool(meta.get("is_high_cost")),
+            "high_cost_status": meta.get("high_cost_status"),
+            "high_cost": bool(meta.get("high_cost")),
+            "source_round_id": rnd.id,
+            "source_week_key": rnd.week_key,
+            "source_round_date": str(rnd.round_date) if rnd.round_date else None,
+        }
+    roster = [by_layer[layer] for layer in sorted(by_layer)]
+    if roster:
+        note = (
+            f"来源：本赛季 round_layer_info.boss_name（按层取最近一次非空记录），"
+            f"高消耗标记来自 season_boss（is_high_cost + high_cost_status）；"
+            f"共 {len(roster)} 层。"
+        )
+    else:
+        note = (
+            f"数据库中本赛季没有 {int(min_layer)} 层及以上的 round_layer_info.boss_name，"
+            "未向模型提供 Boss 名单。"
+        )
+    return {"roster": roster, "source_note": note}
+
+
 def _check_alias_of(db: Session, season_id: int, canonical: str, alias_of: str | None) -> None:
     if not alias_of:
         return

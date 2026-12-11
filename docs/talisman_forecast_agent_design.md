@@ -1859,11 +1859,14 @@ Agent 提示词不再让模型反推血量/伤害。`backend/app/services/agent_
 
 | 字段 | 来源 |
 | --- | --- |
+| `boss_name` / `boss_canonical` | 本赛季该层最近一次录入的 `round_layer_info.boss_name`（原始名）；规范名来自赛季 Boss 名单匹配，未匹配时使用去括号后的原名 |
+| `high_cost` / `high_cost_status` | 赛季 Boss 名单 `season_boss.is_high_cost` + `high_cost_status`；仅 `status=confirmed`、`is_active=true` 且两者均确认时 `high_cost=true` |
 | `boss_hp` | 目标轮 `layer_config_service.get_effective_configs(db, round_id)`（本轮显式配置 → 同赛季前序轮 → 全局 `talisman_damage_chart`） |
 | `talisman_damage` | 同上，直接取该层配置里的 `boss_hp × damage_ratio` |
 | `d1_full_team` | 满员一次挑战伤害（100 人归一）。优先目标轮实测；缺失时用同属性历史周同层 `d1_mid` 的中位数；再缺失时用全部历史周同层中位数 |
+| `d1_full_team_adjusted` | 高消耗层按 `d1_full_team × (1 - ABYSS_AGENT_HIGH_COST_DISCOUNT)` 折算（默认 -30%）；非高消耗等于 `d1_full_team` |
 | `d1_source` | `measured`；或 `median_from_S17-W49`（仅一周贡献）；或 `median_from_N_weeks`；全部历史回退时带 `(all)` |
-| `attempts_estimate` | `boss_hp / d1_full_team`，保留 2 位小数；无法计算时为 `null` |
+| `attempts_estimate` | `boss_hp / d1_full_team_adjusted`，保留 2 位小数；无法计算时为 `null` |
 | `attempts_plan` | 按 `attempts_estimate` 映射：≤1 → `1次`，≤1.5 → `1.5次`，否则 `2次` |
 | `remaining_hp` | 目标轮 `round_layer_info.remaining_hp`（单位：万），无实测时为 `null` |
 
@@ -1873,8 +1876,21 @@ D1 反推复用现有 `backend/app/services/talisman_forecast/d1_reverse.py`：
 - 剩余血量为 0：按 `a=1/1.5/2` 给区间并取中点；
 - 最终按 `100/N_history` 归一到 100 人。
 
-请求 JSON 同时带 `layer_metrics_summary`（层数、缺失配置层数、缺失 D1 层数、实测层数）。
+请求 JSON 同时带 `layer_metrics_summary`（层数、缺失配置层数、缺失 D1 层数、实测层数、高消耗层）。
 模型只负责基于这些数值选择每层打法与补符，不再自行做除法或反推。
+
+> **2026-12-12 Boss 名单与高消耗折减（提示词 v9）**：
+> - 请求 JSON 新增 `boss_roster`（本赛季 60 层及以上每层的 `layer` / `boss_name` / `boss_canonical` /
+>   `high_cost` / 来源轮次）与 `boss_roster_note`（数据来源说明）。名字直接取
+>   `round_layer_info.boss_name`，按层取最近一次非空记录，不生成或猜测名字；缺失时名单为空并附说明。
+> - 高消耗标记直接读取赛季 Boss 名单 `season_boss` 的 `is_high_cost` + `high_cost_status`
+>   （仅 `status=confirmed`、`is_active=true` 的名单行参与；`is_high_cost=true` 且
+>   `high_cost_status=confirmed` 才生效）。
+> - 命中高消耗的层在 `layer_metrics` 中带 `high_cost=true`、`high_cost_status`，并给出
+>   `d1_full_team_adjusted`（`d1_full_team` 按低约 30% 折算，比例由
+>   `ABYSS_AGENT_HIGH_COST_DISCOUNT` 配置，默认 0.3）；`attempts_estimate` / `attempts_plan`
+>   基于折算后的伤害计算。
+> - 提示词在线上 v8 基础上只追加「Boss 名单使用说明 + 高消耗折减规则」并发布 v9；v8 保留可回滚。
 
 > **2026-12-11 统一起始层**：丢符统计、规则引擎（本周推断/逐层方案）与 Agent 推断统一从 60 层起
 > （`ABYSS_STATS_START_LAYER`，默认 60）。
