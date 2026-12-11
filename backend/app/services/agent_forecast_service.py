@@ -20,7 +20,6 @@ from statistics import median
 
 from sqlalchemy.orm import Session
 
-from app.core.config import settings as app_settings
 from app.core.database import SessionLocal
 from app.models.abyss_round import AbyssRound
 from app.models.agent_forecast import AgentForecast, AgentModelConfig, AgentPromptTemplate
@@ -28,7 +27,6 @@ from app.models.season import Season
 from app.services import attribute_config_service, forecast_settings_service, layer_config_service
 from app.services.talisman_forecast import attributes
 from app.services.talisman_forecast.constants import (
-    BASE_LOW_LAYER_MINUTES,
     DEFAULT_HIGH_LAYER_START,
     DEFAULT_MAX_FAILURES,
     DEFAULT_PARTICIPANTS,
@@ -36,10 +34,12 @@ from app.services.talisman_forecast.constants import (
     DEFAULT_TARGET_DEATHS,
     FAILURE_COUNT,
     FORECAST_MAX_LAYER,
-    LAYERS,
     LOW_LAYER_MINUTES,
     LOW_LAYER_START,
     MAX_TOTAL_MINUTES,
+    STATS_BASE_LOW_LAYER_MINUTES,
+    STATS_LAYERS,
+    STATS_START_LAYER,
     layer_time_minutes_map,
 )
 from app.services.talisman_forecast.d1_reverse import reverse_all_samples
@@ -152,8 +152,9 @@ def _default_models() -> list[dict]:
 
 
 def default_system_prompt() -> str:
-    abyss_min = int(app_settings.ABYSS_LAYER_MIN)
-    low_end = abyss_min - 1
+    stats_start = int(STATS_START_LAYER)
+    low_end = stats_start - 1
+    low_fixed_minutes = (stats_start - LOW_LAYER_START) * LOW_LAYER_MINUTES
     return f"""你是《忍者必须死3》深渊家族的符数推算助手。你的任务不是从零预测，而是在给定历史数据和规则引擎结果的基础上做小幅调整，并说明理由。
 
 【游戏与资源规则（固定口径，不得违反）】
@@ -161,24 +162,25 @@ def default_system_prompt() -> str:
 2. 全周额外失败次数上限 {DEFAULT_MAX_FAILURES:g} 次；目标是用满 {DEFAULT_TARGET_DEATHS:g} 次、尽量保留 1 次不用。
 3. 全周总耗时上限 {MAX_TOTAL_MINUTES:g} 分钟，并需为最后进场预留约 2.5 分钟。
 4. 本季最高规划到 {FORECAST_MAX_LAYER} 层。
-5. 时间模型：{LOW_LAYER_START}–{low_end} 层每层按 {LOW_LAYER_MINUTES:g} 分钟计（低层固定 {(abyss_min - LOW_LAYER_START) * LOW_LAYER_MINUTES:g} 分钟）；{abyss_min}–{DEFAULT_HIGH_LAYER_START} 层单次 {LOW_LAYER_MINUTES:g} 分钟；{DEFAULT_HIGH_LAYER_START + 1} 层及以后单次 2.5 分钟。1.5 次和 2 次统一按 5 分钟计。
+5. 统计与推断从 {stats_start} 层起，{stats_start} 层以下不展示、不计入总符和总耗时。时间模型：{LOW_LAYER_START}–{low_end} 层为低层固定耗时（每层 {LOW_LAYER_MINUTES:g} 分钟，合计 {low_fixed_minutes:g} 分钟，不逐层输出）；{stats_start}–{DEFAULT_HIGH_LAYER_START} 层单次 {LOW_LAYER_MINUTES:g} 分钟；{DEFAULT_HIGH_LAYER_START + 1} 层及以后单次 2.5 分钟。1.5 次和 2 次统一按 5 分钟计。
 6. 单层三种打法：1 次 = 全员各打一次，额外失败 0；1.5 次 = 5 队打两次、5 队打一次，额外失败 0.5；2 次 = 全员各打两次，额外失败 1。补符用于补足当次伤害缺口。
 7. 属性分档：1 个 top1 属性 = 3 分，1 个 top2 = 1 分，其它 0 分；分值对应 SS+≥6、SS=5、S=4、A=3、B=2、C=1、D=0。属性越强，同层所需补符越少。
-8. 系统已经根据历史数据算好 layer_metrics（每层的 boss_hp、talisman_damage、d1_full_team、attempts_estimate 等），你必须直接使用这些数值，不要重新推导血量或伤害。
+8. 系统已经根据历史数据算好 layer_metrics（仅包含 {stats_start} 层起的每层 boss_hp、talisman_damage、d1_full_team、attempts_estimate 等），你必须直接使用这些数值，不要重新推导血量或伤害。
+9. 历史样本只保留 {stats_start} 层及以上的逐层数据；rule_engine_reference / rule_layer_plan 可能仍包含 {stats_start} 层以下的旧口径数据，仅作趋势参考，不得计入你的总符、耗时或 layers。
 
 【输入结构】
 你会收到一个 JSON，包含 target（本周轮次与属性）、rule_engine_reference（现有规则引擎结论，含逐层方案 layers）、rule_layer_plan（规则引擎逐层方案参考）、layer_metrics（系统算好的逐层数值）、historical_samples（按相关性挑选的历史周样本），可能包含 clipping_note 说明裁剪了什么。
 
 【输出要求】
 先给 JSON 结论，理由写在 reason 字段里，不要展开推导过程，不要输出推理过程，不要解释。只输出一个严格 JSON 对象，不要 markdown、不要代码块、不要额外文字。字段必须齐全：
-{{"top_layer": <整数，{int(app_settings.ABYSS_LAYER_MIN)} - {FORECAST_MAX_LAYER}>, "total_talismans": <整数，0 - 100>, "total_time_minutes": <数字，0 - {MAX_TOTAL_MINUTES:g}>, "failures_used": <数字，0 - {DEFAULT_MAX_FAILURES:g}>, "reason": "<不超过 200 字的中文理由>", "layers": [{{"layer": <整数>, "attempts": "1次|1.5次|2次", "talismans": <整数>, "hp_remaining": <数字>, "note": "<简短说明>"}}]}}
+{{"top_layer": <整数，{stats_start} - {FORECAST_MAX_LAYER}>, "total_talismans": <整数，0 - 100>, "total_time_minutes": <数字，0 - {MAX_TOTAL_MINUTES:g}>, "failures_used": <数字，0 - {DEFAULT_MAX_FAILURES:g}>, "reason": "<不超过 200 字的中文理由>", "layers": [{{"layer": <整数>, "attempts": "1次|1.5次|2次", "talismans": <整数>, "hp_remaining": <数字>, "note": "<简短说明>"}}]}}
 
 逐层方案要求：
-- layers 必须从 {int(app_settings.ABYSS_LAYER_MIN)} 层覆盖到 top_layer，层号连续、不重复，共 top_layer - {int(app_settings.ABYSS_LAYER_MIN) - 1} 层。
+- layers 必须从 {stats_start} 层覆盖到 top_layer，层号连续、不重复，共 top_layer - {stats_start - 1} 层。
 - attempts 只能是 "1次"、"1.5次"、"2次" 三个值之一。
 - sum(layers 的 talismans) 必须等于 total_talismans（允许 ±1，但应尽量精确）。
 - 层数、总符、耗时、失败次数必须自洽；耗时按规则模型的时间口径估算。
-- 可以参考 rule_layer_plan，但允许根据历史样本做调整。
+- 可以参考 rule_layer_plan，但允许根据历史样本做调整；{stats_start} 层以下的部分直接忽略。
 - layer_metrics 已经由系统算好，直接使用，不要重新推导；每层 note 里引用你使用的 layer_metrics 数值（如 d1_full_team、attempts_estimate），便于核对。
 
 要求：
@@ -204,7 +206,8 @@ def ensure_defaults(db: Session) -> None:
     - 内置模型同步 max_tokens 默认值（Qwen4-max=12288）；
     - 内置模型补开 response_format=json_object（实测 DashScope 两个模型均支持）；
     - 内置模型 note 同步为最新的实测说明；
-    - 内置提示词（updated_by=system）缺少 v4 前置约束时，自动生成 v4 版本。
+    - 内置提示词（updated_by=system）缺少 v4 前置约束时，自动生成 v4 版本；
+    - 缺少「统一起始层（默认 60）」口径时，在现有最大版本之后新增版本（线上 v5 -> v6），不覆盖旧版本。
     """
     existing = {
         m.model_id: m
@@ -246,26 +249,31 @@ def ensure_defaults(db: Session) -> None:
             .order_by(AgentPromptTemplate.version.desc())
             .first()
         )
-        if (
-            active is not None
-            and active.updated_by == "system"
-            and "不要展开推导过程" not in (active.system_prompt or "")
-        ):
-            max_version = db.query(AgentPromptTemplate).order_by(AgentPromptTemplate.version.desc()).first()
-            # 线上已有 v3，本次统一发布为 v4；本地只有 v2 时也直接发 v4，保持版本号一致。
-            next_version = max(max_version.version if max_version else 0, 3) + 1
-            db.query(AgentPromptTemplate).filter(
-                AgentPromptTemplate.is_active == True  # noqa: E712
-            ).update({AgentPromptTemplate.is_active: False})
-            db.add(
-                AgentPromptTemplate(
-                    version=next_version,
-                    system_prompt=default_system_prompt(),
-                    data_note=default_data_note(),
-                    is_active=True,
-                    updated_by="system",
+        if active is not None and active.updated_by == "system":
+            prompt_text = active.system_prompt or ""
+            missing_v4 = "不要展开推导过程" not in prompt_text
+            missing_stats = f"统计与推断从 {int(STATS_START_LAYER)} 层起" not in prompt_text
+            if missing_v4 or missing_stats:
+                max_version = (
+                    db.query(AgentPromptTemplate)
+                    .order_by(AgentPromptTemplate.version.desc())
+                    .first()
                 )
-            )
+                # 缺 v4 前置约束时最低发布 v4；仅缺本季起始层口径时，在线上 v5 之后发布 v6。
+                floor = 3 if missing_v4 else 5
+                next_version = max(max_version.version if max_version else 0, floor) + 1
+                db.query(AgentPromptTemplate).filter(
+                    AgentPromptTemplate.is_active == True  # noqa: E712
+                ).update({AgentPromptTemplate.is_active: False})
+                db.add(
+                    AgentPromptTemplate(
+                        version=next_version,
+                        system_prompt=default_system_prompt(),
+                        data_note=default_data_note(),
+                        is_active=True,
+                        updated_by="system",
+                    )
+                )
     db.commit()
 
 
@@ -457,9 +465,10 @@ def _weekly_samples(
     samples: list[dict] | None = None,
 ) -> tuple[list[dict], str]:
     cfg = forecast_settings_service.get_settings(db)
+    # 从统一起始层（默认 60）起统计：低层固定耗时覆盖 起始层起点..STATS_START_LAYER-1
     base_minutes = max(
         0.0,
-        (int(app_settings.ABYSS_LAYER_MIN) - int(cfg.get("low_layer_start", LOW_LAYER_START)))
+        (int(STATS_START_LAYER) - int(cfg.get("low_layer_start", LOW_LAYER_START)))
         * float(cfg.get("low_layer_minutes", LOW_LAYER_MINUTES)),
     )
     target = db.get(AbyssRound, round_id)
@@ -468,6 +477,9 @@ def _weekly_samples(
 
     grouped: dict[int, list[dict]] = {}
     for sample in (samples if samples is not None else reverse_all_samples(db)["samples"]):
+        # 起始层以下的逐层数据不再喂给模型
+        if int(sample["layer"]) < int(STATS_START_LAYER):
+            continue
         rid = int(sample["round_id"])
         if rid == round_id:
             continue
@@ -582,7 +594,7 @@ def _build_layer_metrics(
     metrics: list[dict] = []
     missing_config = 0
     missing_d1 = 0
-    for layer in LAYERS:
+    for layer in STATS_LAYERS:
         if int(layer) > FORECAST_MAX_LAYER:
             continue
         cfg = configs.get(layer) or {}
@@ -852,8 +864,8 @@ def _number(value, label: str) -> float:
 
 
 def _derive_total_time(layers: list[dict]) -> float:
-    """按现有时间模型累加：低层固定耗时 + 每层次数耗时。"""
-    total = float(BASE_LOW_LAYER_MINUTES)
+    """按统一起始层的时间模型累加：低层固定耗时 + 每层次数耗时。"""
+    total = float(STATS_BASE_LOW_LAYER_MINUTES)
     for item in layers:
         attempts = ATTEMPTS_VALUE[item["attempts"]]
         total += float(layer_time_minutes_map(item["layer"])[attempts])
@@ -915,13 +927,13 @@ def _parse_agent_output(text: str) -> dict:
         raise AgentInvalidResponse("模型返回不合规：缺少字段 top_layer")
     else:
         top_layer = _number(parsed["top_layer"], "top_layer")
-    if top_layer != int(top_layer) or not (app_settings.ABYSS_LAYER_MIN <= top_layer <= FORECAST_MAX_LAYER):
+    if top_layer != int(top_layer) or not (STATS_START_LAYER <= top_layer <= FORECAST_MAX_LAYER):
         raise AgentInvalidResponse(
-            f"模型返回不合规：top_layer 必须是 {app_settings.ABYSS_LAYER_MIN}-{FORECAST_MAX_LAYER} 的整数"
+            f"模型返回不合规：top_layer 必须是 {STATS_START_LAYER}-{FORECAST_MAX_LAYER} 的整数"
         )
     top_layer = int(top_layer)
 
-    expected_layers = list(range(int(app_settings.ABYSS_LAYER_MIN), top_layer + 1))
+    expected_layers = list(range(int(STATS_START_LAYER), top_layer + 1))
     if len(layers) != len(expected_layers):
         raise AgentInvalidResponse(
             f"模型返回不合规：layers 应为 {len(expected_layers)} 层（{expected_layers[0]}-{top_layer}），实际 {len(layers)} 层"
@@ -1138,7 +1150,7 @@ def _layer_check(row: AgentForecast) -> dict | None:
     layers = row.parsed_layers or []
     total = sum(int(item.get("talismans") or 0) for item in layers)
     expected = (
-        int(row.parsed_top_layer) - int(app_settings.ABYSS_LAYER_MIN) + 1
+        int(row.parsed_top_layer) - int(STATS_START_LAYER) + 1
         if row.parsed_top_layer is not None
         else 0
     )

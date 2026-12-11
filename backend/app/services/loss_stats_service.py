@@ -1,7 +1,8 @@
 """丢符统计服务：两张表的数据聚合。
 
-表1：小队 0-9 × 层数 56-75 + 空列 的丢符人数矩阵，含合计行。
-表2：层数 56-75 的 血量/Boss/次数/丢符数（丢符数取自表1合计）。
+表1：小队 0-9 × 层数（统一起始层，默认 60 起）× 空列 的丢符人数矩阵，含合计行。
+表2：层数（统一起始层起）的 血量/Boss/次数/丢符数（丢符数取自表1合计）。
+起始层以下的丢符记录不展示、不参与合计/场均/各层次数。
 """
 from __future__ import annotations
 
@@ -14,8 +15,13 @@ from app.models.round_layer_info import RoundLayerInfo
 from app.models.squad import Squad
 from app.models.talisman_loss import TalismanLoss
 
-# 层数范围（0 为未丢符，不在此列）
-LAYERS = list(range(settings.ABYSS_LAYER_MIN, settings.ABYSS_LAYER_MAX + 1))
+# 统计层数范围（0 为未丢符，不在此列）；从统一起始层（默认 60）起
+LAYERS = list(
+    range(
+        max(settings.ABYSS_LAYER_MIN, settings.ABYSS_STATS_START_LAYER),
+        settings.ABYSS_LAYER_MAX + 1,
+    )
+)
 
 # 血量单位：万。从 DB 读取时 /10000 得到。
 

@@ -208,8 +208,8 @@ const seasons = ref([])
 const seasonId = ref(null)
 const rounds = ref([])
 const roundId = ref(null)
-const layers = []
-for (let i = 56; i <= 75; i++) layers.push(i)
+// 层数范围由后端统一起始层配置返回（默认 60 起），前端不再硬编码
+const layers = ref([])
 
 // squadRows 末尾追加一行 __isSummary 合计行；layerRows 同理
 const squadRows = ref([])
@@ -288,6 +288,7 @@ async function loadData() {
     apiLossStatsMatrix(roundId.value),
     apiLossStatsLayerInfo(roundId.value),
   ])
+  layers.value = matrix.layers || []
   const dataRows = matrix.squads.map(sq => ({ label: `第${sq.squad_no}队`, ...sq.counts }))
   squadRows.value = [...dataRows, { label: '合计', __isSummary: true, ...matrix.totals }]
   const rows = info.rows
@@ -432,7 +433,7 @@ async function openLayerConfigDlg() {
     // 记住打开弹窗时的赛季，保存时只允许写这个赛季的轮次
     cfgSeasonId.value = seasonId.value
     const all = await apiLayerConfigs(baseRoundId, seasonId.value)
-    const wanted = new Set([0, ...layers])
+    const wanted = new Set([0, ...layers.value])
     cfgRows.value = all
       .filter(r => wanted.has(r.layer))
       .sort((a, b) => a.layer - b.layer)
@@ -441,8 +442,8 @@ async function openLayerConfigDlg() {
         boss_hp_wan: r.boss_hp_wan,
         damage_ratio: r.damage_ratio,
       }))
-    // 用 56 层的比例初始化统一比例（通常所有层一致）
-    const first = cfgRows.value.find(r => r.layer === 56) || cfgRows.value[0]
+    // 用当前起始层的比例初始化统一比例（通常所有层一致）
+    const first = cfgRows.value.find(r => r.layer === layers.value[0]) || cfgRows.value[0]
     globalRatioPct.value = first ? Math.round(first.damage_ratio * 1000) / 10 : 1.4
     // 默认只选中当前轮（列表已按日期倒序，第一项即最近的周五轮次）
     targetRoundIds.value = baseRoundId ? [baseRoundId] : []

@@ -3,6 +3,10 @@ from app.core.config import settings
 
 LAYERS = list(range(settings.ABYSS_LAYER_MIN, settings.ABYSS_LAYER_MAX + 1))
 
+# 统计与推断统一起始层（默认 60）：统计页、层信息表、Agent layer_metrics 与历史样本都从这里开始。
+STATS_START_LAYER = max(int(settings.ABYSS_LAYER_MIN), int(settings.ABYSS_STATS_START_LAYER))
+STATS_LAYERS = [layer for layer in LAYERS if layer >= STATS_START_LAYER]
+
 # 本季口径：最高只规划到 74 层
 FORECAST_MAX_LAYER = 74
 FORECAST_LAYERS = [l for l in LAYERS if l <= FORECAST_MAX_LAYER]
@@ -18,6 +22,10 @@ DEFAULT_TARGET_DEATHS = 4
 LOW_LAYER_START = 50
 LOW_LAYER_MINUTES = 1.0
 BASE_LOW_LAYER_MINUTES = (settings.ABYSS_LAYER_MIN - LOW_LAYER_START) * LOW_LAYER_MINUTES
+# Agent 从 STATS_START_LAYER 起统计时，低层固定耗时需覆盖 50..STATS_START_LAYER-1。
+STATS_BASE_LOW_LAYER_MINUTES = max(
+    0.0, (STATS_START_LAYER - LOW_LAYER_START) * LOW_LAYER_MINUTES
+)
 MAX_TOTAL_MINUTES = 60.0
 DEFAULT_HIGH_LAYER_START = 60
 

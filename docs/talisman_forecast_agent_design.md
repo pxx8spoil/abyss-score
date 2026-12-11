@@ -1854,8 +1854,8 @@ S17-W08（风系）复盘
 ## Agent 推断：layer_metrics 计算口径
 
 Agent 提示词不再让模型反推血量/伤害。`backend/app/services/agent_forecast_service.py` 的
-`_build_layer_metrics()` 会先把 56–74 层（`constants.LAYERS`）的下列数据算好并写入请求 JSON
-的 `layer_metrics`：
+`_build_layer_metrics()` 会先把统一起始层（`ABYSS_STATS_START_LAYER`，默认 60）到 74 层
+（`constants.STATS_LAYERS`）的下列数据算好并写入请求 JSON 的 `layer_metrics`：
 
 | 字段 | 来源 |
 | --- | --- |
@@ -1875,3 +1875,10 @@ D1 反推复用现有 `backend/app/services/talisman_forecast/d1_reverse.py`：
 
 请求 JSON 同时带 `layer_metrics_summary`（层数、缺失配置层数、缺失 D1 层数、实测层数）。
 模型只负责基于这些数值选择每层打法与补符，不再自行做除法或反推。
+
+> **2026-12-11 统一起始层**：丢符统计与 Agent 推断统一从 60 层起（`ABYSS_STATS_START_LAYER`，默认 60）。
+> - 丢符统计两张表只展示/合计 60 层及以上，60 层以下的丢符记录不参与合计、场均和各层次数；
+> - Agent 的 `layer_metrics` 只覆盖 60–74 层，历史样本中 60 层以下的逐层数据不再进入请求 JSON；
+> - 提示词要求 `layers` 从 60 层覆盖到 `top_layer`，时间口径为：50–59 层每层 1 分钟（低层固定 10 分钟）、
+>   60 层单次 1 分钟、61 层及以后单次 2.5 分钟、1.5/2 次统一 5 分钟；
+> - 已结算锁定轮次（1–15）的快照数据不重算、不改写；规则引擎自身的历史结果同样不回溯重算。

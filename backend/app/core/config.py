@@ -49,6 +49,9 @@ class Settings:
     ABYSS_LAYER_MIN: int = int(os.getenv("ABYSS_LAYER_MIN", "56"))
     ABYSS_LAYER_MAX: int = int(os.getenv("ABYSS_LAYER_MAX", "75"))
 
+    # 统计与推断的统一起始层：此层以下不再展示、不再参与合计，也不喂给 Agent。
+    ABYSS_STATS_START_LAYER: int = int(os.getenv("ABYSS_STATS_START_LAYER", "60"))
+
     # 启动时是否执行建表/补列；生产默认 false，上线前跑 python -m app.bootstrap_schema
     AUTO_MIGRATE: bool = _env_bool("ABYSS_AUTO_MIGRATE", False)
 

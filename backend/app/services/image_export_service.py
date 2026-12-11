@@ -505,7 +505,7 @@ def render_abyss_table_image(db: Session, round_id: int, public: bool = True) ->
 def render_loss_stats_image(db: Session, round_id: int) -> bytes:
     """丢符统计两张表高清 PNG。
 
-    表1：小队 0-9 × 层数 56-75 + 空列，含合计行。
+    表1：小队 0-9 × 层数（统一起始层，默认 60 起）+ 空列，含合计行。
     表2：层数/血量/Boss/次数/丢符数，含合计行。
     两表之间显示深渊属性（加大加粗）。
     """

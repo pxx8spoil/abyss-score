@@ -41,11 +41,11 @@ def _layers(top_layer: int, talismans: int = 1) -> list[dict]:
             "hp_remaining": 0,
             "note": "test",
         }
-        for layer in range(56, top_layer + 1)
+        for layer in range(60, top_layer + 1)
     ]
 
 
-def _valid_content(top_layer: int = 58) -> str:
+def _valid_content(top_layer: int = 62) -> str:
     layers = _layers(top_layer)
     return json.dumps(
         {
@@ -102,22 +102,22 @@ def test_success_parse_live(db):
     assert result["status"] == "success"
     parsed = result["result"]
     layers = parsed["layers"]
-    assert 56 <= parsed["top_layer"] <= 74
-    assert len(layers) == parsed["top_layer"] - 55
-    assert [item["layer"] for item in layers] == list(range(56, parsed["top_layer"] + 1))
+    assert 60 <= parsed["top_layer"] <= 74
+    assert len(layers) == parsed["top_layer"] - 59
+    assert [item["layer"] for item in layers] == list(range(60, parsed["top_layer"] + 1))
     assert abs(sum(item["talismans"] for item in layers) - parsed["total_talismans"]) <= 1
     assert all(item["attempts"] in ("1次", "1.5次", "2次") for item in layers)
 
 
 def test_async_task_success(db, monkeypatch):
-    monkeypatch.setattr(svc, "_post_chat", _fake_post(_valid_content(58)))
+    monkeypatch.setattr(svc, "_post_chat", _fake_post(_valid_content(62)))
     submitted = svc.submit_agent_task(db, ROUND_ID, ATTRIBUTE, MODEL, created_by="pytest-async")
     assert submitted["status"] == "pending"
     assert submitted["task_id"]
 
     task = _wait_task(db, submitted["task_id"])
     assert task["status"] == "success"
-    assert task["result"]["top_layer"] == 58
+    assert task["result"]["top_layer"] == 62
     assert len(task["result"]["layers"]) == 3
     assert task["layers_check"]["ok"] is True
 
@@ -154,7 +154,7 @@ def test_invalid_response(db, monkeypatch):
 
 def test_invalid_layers(db, monkeypatch):
     # 缺少一层
-    broken = json.loads(_valid_content(58))
+    broken = json.loads(_valid_content(62))
     broken["layers"] = broken["layers"][:-1]
     monkeypatch.setattr(svc, "_post_chat", _fake_post(json.dumps(broken, ensure_ascii=False)))
     with pytest.raises(svc.AgentInvalidResponse) as exc:
@@ -163,13 +163,13 @@ def test_invalid_layers(db, monkeypatch):
 
 def test_totals_consistency_retry_fixed(db, monkeypatch):
     """总数与逐层不符时先反馈重试；第二次自洽则直接成功，不做修正。"""
-    broken = json.loads(_valid_content(58))
+    broken = json.loads(_valid_content(62))
     broken["total_talismans"] = 99
     calls = {"n": 0}
 
     def fake_post(*_args, **_kwargs):
         calls["n"] += 1
-        content = broken if calls["n"] == 1 else json.loads(_valid_content(58))
+        content = broken if calls["n"] == 1 else json.loads(_valid_content(62))
         return (
             {
                 "choices": [
@@ -193,9 +193,9 @@ def test_totals_consistency_retry_fixed(db, monkeypatch):
 
 def test_totals_consistency_correction(db, monkeypatch):
     """两轮都不自洽时以逐层为准覆盖总数，并记录修正字段。"""
-    first = json.loads(_valid_content(58))
+    first = json.loads(_valid_content(62))
     first["total_talismans"] = 99
-    second = json.loads(_valid_content(58))
+    second = json.loads(_valid_content(62))
     second["total_talismans"] = 50
     calls = {"n": 0}
 
@@ -233,14 +233,14 @@ def test_totals_consistency_correction(db, monkeypatch):
 
 def test_bare_array_fallback(db, monkeypatch):
     """模型只返回顶层 layers 数组时，按数组推断顶层字段。"""
-    monkeypatch.setattr(svc, "_post_chat", _fake_post(json.dumps(_layers(58), ensure_ascii=False)))
+    monkeypatch.setattr(svc, "_post_chat", _fake_post(json.dumps(_layers(62), ensure_ascii=False)))
     result = svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
     assert result["status"] == "success"
     assert result["parse_fallback"] == "bare_array"
     parsed = result["result"]
-    assert parsed["top_layer"] == 58
+    assert parsed["top_layer"] == 62
     assert parsed["total_talismans"] == 3
-    assert parsed["total_time_minutes"] == 9.0
+    assert parsed["total_time_minutes"] == 16.0
     assert parsed["failures_used"] == 0.0
     assert parsed["reason"] == ""
     assert set(result["derived_fields"]) == {
@@ -257,9 +257,9 @@ def test_bare_array_fallback(db, monkeypatch):
 def test_wrapped_array_fallback(db, monkeypatch):
     """plan/data/result 包裹数组时，取内部 layers 并按打法推算耗时与失败。"""
     layers = [
-        {"layer": 56, "attempts": "1次", "talismans": 1, "hp_remaining": 0, "note": "a"},
-        {"layer": 57, "attempts": "1.5次", "talismans": 1, "hp_remaining": 0, "note": "b"},
-        {"layer": 58, "attempts": "2次", "talismans": 1, "hp_remaining": 0, "note": "c"},
+        {"layer": 60, "attempts": "1次", "talismans": 1, "hp_remaining": 0, "note": "a"},
+        {"layer": 61, "attempts": "1.5次", "talismans": 1, "hp_remaining": 0, "note": "b"},
+        {"layer": 62, "attempts": "2次", "talismans": 1, "hp_remaining": 0, "note": "c"},
     ]
     monkeypatch.setattr(
         svc, "_post_chat", _fake_post(json.dumps({"plan": layers}, ensure_ascii=False))
@@ -268,39 +268,39 @@ def test_wrapped_array_fallback(db, monkeypatch):
     assert result["status"] == "success"
     assert result["parse_fallback"] == "wrapped"
     parsed = result["result"]
-    assert parsed["top_layer"] == 58
+    assert parsed["top_layer"] == 62
     assert parsed["total_talismans"] == 3
-    assert parsed["total_time_minutes"] == 17.0
+    assert parsed["total_time_minutes"] == 21.0
     assert parsed["failures_used"] == 1.5
     assert result["layers_check"]["ok"] is True
 
 
 def test_single_object_array_fallback(db, monkeypatch):
     """顶层是单元素数组且元素含 layers 时，按 wrapped 解析。"""
-    payload = json.loads(_valid_content(58))
+    payload = json.loads(_valid_content(62))
     monkeypatch.setattr(
         svc, "_post_chat", _fake_post(json.dumps([payload], ensure_ascii=False))
     )
     result = svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
     assert result["status"] == "success"
     assert result["parse_fallback"] == "wrapped"
-    assert result["result"]["top_layer"] == 58
+    assert result["result"]["top_layer"] == 62
     assert result["result"]["total_talismans"] == 3
 
 
 def test_bare_array_missing_optional_fields(db, monkeypatch):
     """数组层缺少 hp_remaining/note 时按容错默认值补齐。"""
     layers = [
-        {"layer": 56, "attempts": "1次", "talismans": 2},
-        {"layer": 57, "attempts": "1次", "talismans": 0},
-        {"layer": 58, "attempts": "1次", "talismans": 0},
+        {"layer": 60, "attempts": "1次", "talismans": 2},
+        {"layer": 61, "attempts": "1次", "talismans": 0},
+        {"layer": 62, "attempts": "1次", "talismans": 0},
     ]
     monkeypatch.setattr(svc, "_post_chat", _fake_post(json.dumps(layers, ensure_ascii=False)))
     result = svc.run_agent_forecast(db, ROUND_ID, ATTRIBUTE, MODEL)
     assert result["status"] == "success"
     assert result["parse_fallback"] == "bare_array"
     parsed = result["result"]
-    assert parsed["top_layer"] == 58
+    assert parsed["top_layer"] == 62
     assert parsed["total_talismans"] == 2
     assert all(item["hp_remaining"] == 0 for item in parsed["layers"])
     assert result["layers_check"]["ok"] is True
@@ -332,7 +332,7 @@ def test_empty_content_retry_success(db, monkeypatch):
         return (
             {
                 "choices": [
-                    {"message": {"content": _valid_content(58)}, "finish_reason": "stop"}
+                    {"message": {"content": _valid_content(62)}, "finish_reason": "stop"}
                 ],
                 "usage": {
                     "prompt_tokens": 120,
