@@ -20,6 +20,7 @@ from statistics import median
 
 from sqlalchemy.orm import Session
 
+from app.core.config import settings as app_settings
 from app.core.database import SessionLocal
 from app.models.abyss_round import AbyssRound
 from app.models.agent_forecast import AgentForecast, AgentModelConfig, AgentPromptTemplate
@@ -27,6 +28,7 @@ from app.models.season import Season
 from app.services import attribute_config_service, forecast_settings_service, layer_config_service
 from app.services.talisman_forecast import attributes
 from app.services.talisman_forecast.constants import (
+    BASE_LOW_LAYER_MINUTES,
     DEFAULT_HIGH_LAYER_START,
     DEFAULT_MAX_FAILURES,
     DEFAULT_PARTICIPANTS,
@@ -37,7 +39,6 @@ from app.services.talisman_forecast.constants import (
     LOW_LAYER_MINUTES,
     LOW_LAYER_START,
     MAX_TOTAL_MINUTES,
-    STATS_BASE_LOW_LAYER_MINUTES,
     STATS_LAYERS,
     STATS_START_LAYER,
     layer_time_minutes_map,
@@ -153,8 +154,9 @@ def _default_models() -> list[dict]:
 
 def default_system_prompt() -> str:
     stats_start = int(STATS_START_LAYER)
-    low_end = stats_start - 1
-    low_fixed_minutes = (stats_start - LOW_LAYER_START) * LOW_LAYER_MINUTES
+    abyss_min = int(app_settings.ABYSS_LAYER_MIN)
+    low_end = abyss_min - 1
+    low_fixed_minutes = (abyss_min - LOW_LAYER_START) * LOW_LAYER_MINUTES
     return f"""你是《忍者必须死3》深渊家族的符数推算助手。你的任务不是从零预测，而是在给定历史数据和规则引擎结果的基础上做小幅调整，并说明理由。
 
 【游戏与资源规则（固定口径，不得违反）】
@@ -162,11 +164,11 @@ def default_system_prompt() -> str:
 2. 全周额外失败次数上限 {DEFAULT_MAX_FAILURES:g} 次；目标是用满 {DEFAULT_TARGET_DEATHS:g} 次、尽量保留 1 次不用。
 3. 全周总耗时上限 {MAX_TOTAL_MINUTES:g} 分钟，并需为最后进场预留约 2.5 分钟。
 4. 本季最高规划到 {FORECAST_MAX_LAYER} 层。
-5. 统计与推断从 {stats_start} 层起，{stats_start} 层以下不展示、不计入总符和总耗时。时间模型：{LOW_LAYER_START}–{low_end} 层为低层固定耗时（每层 {LOW_LAYER_MINUTES:g} 分钟，合计 {low_fixed_minutes:g} 分钟，不逐层输出）；{stats_start}–{DEFAULT_HIGH_LAYER_START} 层单次 {LOW_LAYER_MINUTES:g} 分钟；{DEFAULT_HIGH_LAYER_START + 1} 层及以后单次 2.5 分钟。1.5 次和 2 次统一按 5 分钟计。
+5. 统计与推断从 {stats_start} 层起，{stats_start} 层以下不逐层输出、不计入总符。时间模型：{LOW_LAYER_START}–{low_end} 层每层按 {LOW_LAYER_MINUTES:g} 分钟计（低层固定 {low_fixed_minutes:g} 分钟）；{abyss_min}–{DEFAULT_HIGH_LAYER_START} 层单次 {LOW_LAYER_MINUTES:g} 分钟；{DEFAULT_HIGH_LAYER_START + 1} 层及以后单次 2.5 分钟。1.5 次和 2 次统一按 5 分钟计。
 6. 单层三种打法：1 次 = 全员各打一次，额外失败 0；1.5 次 = 5 队打两次、5 队打一次，额外失败 0.5；2 次 = 全员各打两次，额外失败 1。补符用于补足当次伤害缺口。
 7. 属性分档：1 个 top1 属性 = 3 分，1 个 top2 = 1 分，其它 0 分；分值对应 SS+≥6、SS=5、S=4、A=3、B=2、C=1、D=0。属性越强，同层所需补符越少。
 8. 系统已经根据历史数据算好 layer_metrics（仅包含 {stats_start} 层起的每层 boss_hp、talisman_damage、d1_full_team、attempts_estimate 等），你必须直接使用这些数值，不要重新推导血量或伤害。
-9. 历史样本只保留 {stats_start} 层及以上的逐层数据；rule_engine_reference / rule_layer_plan 可能仍包含 {stats_start} 层以下的旧口径数据，仅作趋势参考，不得计入你的总符、耗时或 layers。
+9. 历史样本只保留 {stats_start} 层及以上的逐层数据；rule_engine_reference / rule_layer_plan 同样从 {stats_start} 层起，不得把 {stats_start} 层以下计入你的总符或 layers。
 
 【输入结构】
 你会收到一个 JSON，包含 target（本周轮次与属性）、rule_engine_reference（现有规则引擎结论，含逐层方案 layers）、rule_layer_plan（规则引擎逐层方案参考）、layer_metrics（系统算好的逐层数值）、historical_samples（按相关性挑选的历史周样本），可能包含 clipping_note 说明裁剪了什么。
@@ -207,7 +209,8 @@ def ensure_defaults(db: Session) -> None:
     - 内置模型补开 response_format=json_object（实测 DashScope 两个模型均支持）；
     - 内置模型 note 同步为最新的实测说明；
     - 内置提示词（updated_by=system）缺少 v4 前置约束时，自动生成 v4 版本；
-    - 缺少「统一起始层（默认 60）」口径时，在现有最大版本之后新增版本（线上 v5 -> v6），不覆盖旧版本。
+    - 缺少「统一起始层（默认 60）」口径时，在现有最大版本之后新增版本（线上 v5 -> v6）；
+    - 时间口径回退为原口径时，在线上 v6 之后新增 v7；均不覆盖旧版本。
     """
     existing = {
         m.model_id: m
@@ -251,16 +254,26 @@ def ensure_defaults(db: Session) -> None:
         )
         if active is not None and active.updated_by == "system":
             prompt_text = active.system_prompt or ""
+            low_fixed_minutes = (
+                int(app_settings.ABYSS_LAYER_MIN) - LOW_LAYER_START
+            ) * LOW_LAYER_MINUTES
             missing_v4 = "不要展开推导过程" not in prompt_text
             missing_stats = f"统计与推断从 {int(STATS_START_LAYER)} 层起" not in prompt_text
-            if missing_v4 or missing_stats:
+            missing_time = f"低层固定 {low_fixed_minutes:g} 分钟" not in prompt_text
+            if missing_v4 or missing_stats or missing_time:
                 max_version = (
                     db.query(AgentPromptTemplate)
                     .order_by(AgentPromptTemplate.version.desc())
                     .first()
                 )
-                # 缺 v4 前置约束时最低发布 v4；仅缺本季起始层口径时，在线上 v5 之后发布 v6。
-                floor = 3 if missing_v4 else 5
+                # 缺 v4 前置约束时最低发布 v4；缺本季起始层口径时在线上 v5 后发布 v6；
+                # 仅时间口径回退时在线上 v6 后发布 v7。
+                if missing_v4:
+                    floor = 3
+                elif missing_stats:
+                    floor = 5
+                else:
+                    floor = 6
                 next_version = max(max_version.version if max_version else 0, floor) + 1
                 db.query(AgentPromptTemplate).filter(
                     AgentPromptTemplate.is_active == True  # noqa: E712
@@ -465,10 +478,10 @@ def _weekly_samples(
     samples: list[dict] | None = None,
 ) -> tuple[list[dict], str]:
     cfg = forecast_settings_service.get_settings(db)
-    # 从统一起始层（默认 60）起统计：低层固定耗时覆盖 起始层起点..STATS_START_LAYER-1
+    # 时间口径保持原模型：低层固定耗时覆盖 50..ABYSS_LAYER_MIN-1
     base_minutes = max(
         0.0,
-        (int(STATS_START_LAYER) - int(cfg.get("low_layer_start", LOW_LAYER_START)))
+        (int(app_settings.ABYSS_LAYER_MIN) - int(cfg.get("low_layer_start", LOW_LAYER_START)))
         * float(cfg.get("low_layer_minutes", LOW_LAYER_MINUTES)),
     )
     target = db.get(AbyssRound, round_id)
@@ -864,8 +877,8 @@ def _number(value, label: str) -> float:
 
 
 def _derive_total_time(layers: list[dict]) -> float:
-    """按统一起始层的时间模型累加：低层固定耗时 + 每层次数耗时。"""
-    total = float(STATS_BASE_LOW_LAYER_MINUTES)
+    """按原时间模型累加：低层固定耗时 + 每层次数耗时。"""
+    total = float(BASE_LOW_LAYER_MINUTES)
     for item in layers:
         attempts = ATTEMPTS_VALUE[item["attempts"]]
         total += float(layer_time_minutes_map(item["layer"])[attempts])

@@ -9,19 +9,14 @@ from __future__ import annotations
 from collections import defaultdict
 from sqlalchemy.orm import Session
 
-from app.core.config import settings
 from app.models.abyss_round import AbyssRound
 from app.models.round_layer_info import RoundLayerInfo
 from app.models.squad import Squad
 from app.models.talisman_loss import TalismanLoss
+from app.services.talisman_forecast.constants import STATS_LAYERS
 
-# 统计层数范围（0 为未丢符，不在此列）；从统一起始层（默认 60）起
-LAYERS = list(
-    range(
-        max(settings.ABYSS_LAYER_MIN, settings.ABYSS_STATS_START_LAYER),
-        settings.ABYSS_LAYER_MAX + 1,
-    )
-)
+# 统计层数范围（0 为未丢符，不在此列）；与规则引擎/Agent 共用统一起始层（默认 60）
+LAYERS = STATS_LAYERS
 
 # 血量单位：万。从 DB 读取时 /10000 得到。
 

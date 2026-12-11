@@ -17,10 +17,19 @@ import pytest
 from app.core.database import SessionLocal
 from app.models.agent_forecast import AgentForecast
 from app.services import agent_forecast_service as svc
+from app.services.talisman_forecast import constants as forecast_constants
 
 ROUND_ID = 19
 ATTRIBUTE = "雷+水+风"
 MODEL = "qwen3.8-max"
+
+
+def test_forecast_layers_start_at_stats_start():
+    """规则引擎的逐层规划范围与统计/Agent 共用统一起始层。"""
+    assert forecast_constants.LAYERS[0] == forecast_constants.STATS_START_LAYER
+    layers = forecast_constants.forecast_layers(forecast_constants.FORECAST_MAX_LAYER)
+    assert layers[0] == forecast_constants.STATS_START_LAYER
+    assert layers[-1] == forecast_constants.FORECAST_MAX_LAYER
 
 
 @pytest.fixture()
@@ -240,7 +249,7 @@ def test_bare_array_fallback(db, monkeypatch):
     parsed = result["result"]
     assert parsed["top_layer"] == 62
     assert parsed["total_talismans"] == 3
-    assert parsed["total_time_minutes"] == 16.0
+    assert parsed["total_time_minutes"] == 12.0
     assert parsed["failures_used"] == 0.0
     assert parsed["reason"] == ""
     assert set(result["derived_fields"]) == {
@@ -270,7 +279,7 @@ def test_wrapped_array_fallback(db, monkeypatch):
     parsed = result["result"]
     assert parsed["top_layer"] == 62
     assert parsed["total_talismans"] == 3
-    assert parsed["total_time_minutes"] == 21.0
+    assert parsed["total_time_minutes"] == 17.0
     assert parsed["failures_used"] == 1.5
     assert result["layers_check"]["ok"] is True
 
