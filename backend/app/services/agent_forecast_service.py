@@ -981,6 +981,24 @@ def _extract_json(text: str) -> tuple[dict, str | None]:
                     len(candidate["layers"]),
                 )
                 return candidate, "wrapped"
+        # 模型偶发把整段对话（role/content 消息数组）当成 JSON 返回：
+        # 从 assistant 的 content 里恢复真正的方案对象，避免整单失败。
+        for candidate in reversed(first):
+            if not isinstance(candidate, dict):
+                continue
+            inner_text = candidate.get("content")
+            if not isinstance(inner_text, str) or not inner_text.strip():
+                continue
+            try:
+                inner, _ = decoder.raw_decode(inner_text.strip())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(inner, dict) and isinstance(inner.get("layers"), list):
+                logger.warning(
+                    "Agent 返回消息记录，已从 content 恢复方案（%d 层）",
+                    len(inner["layers"]),
+                )
+                return inner, "wrapped"
         logger.warning("Agent 返回顶层数组，按 bare_array 容错解析（%d 层）", len(first))
         return {"layers": first}, "bare_array"
     if not isinstance(first, dict):
