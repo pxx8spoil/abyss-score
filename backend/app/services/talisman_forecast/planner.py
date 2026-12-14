@@ -3,14 +3,18 @@
 口径（docs/talisman_forecast_agent_design.md 4.1 / 4.3）：
 - 1 次 2.5 分钟；1.5 / 2 次都是 5 分钟；
 - 1.5 次记 0.5 次失败，2 次记 1 次失败；
-- 全周符数共享 N 张，单层 q <= N；失败次数硬上限 5 次（10 个 0.5 单位）；
+- 「两次挑战折算次数」与失败次数同源：1.5 次记 0.5、2 次记 1，
+  两次 1.5 次 = 一次 2 次；全周合计目标为 target_deaths（默认 4），硬上限 5 次
+  （10 个 0.5 单位）；
+- 全周符数共享 N 张，单层 q <= N；
 - 目标为字典序：
   1) 最高层最大化；
-  2) 失败次数尽量贴近 target_deaths（默认 4），|deaths - target| 越小越好；
+  2) exact_deaths=True 时优先让两次挑战折算次数正好等于 target_deaths；
+  3) 失败次数尽量贴近 target_deaths，|deaths - target| 越小越好；
      差距相同时优先少于 5 次，不把 5 次用满；
-  3) 总耗时最小（硬约束：总耗时 + reserve_minutes <= max_total_minutes，
+  4) 总耗时最小（硬约束：总耗时 + reserve_minutes <= max_total_minutes，
      为最后一次进场预留时间）；
-  4) 总符数最少。
+  5) 总符数最少。
 - target_deaths=None 时退回旧目标：最高层 -> 最短耗时 -> 最少失败 -> 最少符。
 """
 from __future__ import annotations
@@ -118,6 +122,7 @@ def solve_week(
     target_deaths: float | None = None,
     reserve_minutes: float = 0.0,
     reserve_mode: str = "cap",
+    exact_deaths: bool = False,
 ) -> dict:
     """在整周共享符数、失败预算与总耗时约束下求最优逐层方案。
 
@@ -126,13 +131,17 @@ def solve_week(
     reserve_minutes 为最后进场预留时间；reserve_mode="cap" 时硬约束为
     「累计耗时 + reserve_minutes <= max_total_minutes」；
     reserve_mode="validate_only" 时只做最后进场校验，不压缩 DP 可用时长。
+    exact_deaths=True 时（target_deaths 非空），优先让两次挑战折算次数 /
+    失败次数正好等于目标（默认 4），不可达时才退化为最接近的值。
     prefer_single_layers 中的层优先用 1 次 + 补符；剩余符预算不够时回退到 1.5/2 次。
     返回 {top_layer, total_talismans, total_time_minutes, failures_used,
-    deaths_used, deaths_target, deaths_gap, plan}。
+    deaths_used, deaths_target, deaths_gap, two_challenge_units,
+    two_challenge_target, two_challenge_exact, plan}。
     """
     N = int(total_talismans)
     max_units = int(round(max_failures * 2))
     max_failures = float(max_failures)
+    exact_deaths = bool(exact_deaths)
     reserve_minutes = max(0.0, float(reserve_minutes or 0.0))
     reserve_mode = "validate_only" if reserve_mode == "validate_only" else "cap"
     # cap：预留时间算进硬约束，避免最后一次来不及进场；
@@ -153,13 +162,21 @@ def solve_week(
             return (time_used, used_f, used_t)
         deaths = used_f * 0.5
         gap = abs(deaths - effective_target)
+        # exact_deaths 时先保证正好等于目标，再比差距
+        exact_miss = 0 if (not exact_deaths or gap <= 1e-9) else 1
         # 差距相同时优先少于上限，避免把 5 次用满
         at_cap = 1 if deaths >= max_failures - 1e-9 else 0
-        return (gap, at_cap, time_used, used_t)
+        return (exact_miss, gap, at_cap, time_used, used_t)
 
     prefer_single_layers = prefer_single_layers or set()
+    exact_units = (
+        int(round(effective_target * 2))
+        if exact_deaths and effective_target is not None
+        else None
+    )
     states: dict[tuple[int, int], tuple[float, tuple]] = {(0, 0): (float(base_minutes), ())}
     best_by_layer: dict[int, tuple[tuple[int, int], float, tuple]] = {}
+    best_any_by_layer: dict[int, tuple[tuple[int, int], float, tuple]] = {}
 
     for layer in sorted(layer_options):
         pruned = _prune(
@@ -197,11 +214,31 @@ def solve_week(
         if not new_states:
             break
         states = new_states
-        best_key, (best_time, best_path) = min(
+        best_any_key, (best_any_time, best_any_path) = min(
             states.items(),
             key=lambda kv: _state_key(kv[0][1], kv[1][0], kv[0][0]),
         )
-        best_by_layer[layer] = (best_key, best_time, best_path)
+        best_any_by_layer[layer] = (best_any_key, best_any_time, best_any_path)
+        if exact_units is None:
+            best_by_layer[layer] = best_any_by_layer[layer]
+        else:
+            # 硬约束：只把「两次挑战折算次数正好等于目标」的状态作为候选 top；
+            # 该层没有精确解时继续向后推进，但不会成为最终最高层。
+            exact_states = {
+                key: value for key, value in states.items() if key[1] == exact_units
+            }
+            if exact_states:
+                best_key, (best_time, best_path) = min(
+                    exact_states.items(),
+                    key=lambda kv: _state_key(kv[0][1], kv[1][0], kv[0][0]),
+                )
+                best_by_layer[layer] = (best_key, best_time, best_path)
+
+    exact_fallback = False
+    if not best_by_layer and best_any_by_layer:
+        # 任何层都凑不到精确目标时，才退回「最接近目标」的方案
+        best_by_layer = best_any_by_layer
+        exact_fallback = True
 
     if not best_by_layer:
         return {
@@ -214,6 +251,14 @@ def solve_week(
             "deaths_gap": (
                 abs(effective_target) if effective_target is not None else None
             ),
+            "two_challenge_units": 0.0,
+            "two_challenge_target": effective_target,
+            "two_challenge_exact": (
+                abs(effective_target) <= 1e-9 if effective_target is not None else None
+            ),
+            "exact_deaths": exact_deaths,
+            "exact_fallback": False,
+            "top_layer_without_exact": None,
             "reserve_minutes": reserve_minutes,
             "reserve_mode": reserve_mode,
             "effective_max_total_minutes": effective_cap,
@@ -242,6 +287,17 @@ def solve_week(
         "deaths_gap": (
             round(abs(deaths_used - effective_target), 2)
             if effective_target is not None else None
+        ),
+        "two_challenge_units": deaths_used,
+        "two_challenge_target": effective_target,
+        "two_challenge_exact": (
+            abs(deaths_used - effective_target) <= 1e-9
+            if effective_target is not None else None
+        ),
+        "exact_deaths": exact_deaths,
+        "exact_fallback": exact_fallback,
+        "top_layer_without_exact": (
+            max(best_any_by_layer) if best_any_by_layer else None
         ),
         "reserve_minutes": reserve_minutes,
         "reserve_mode": reserve_mode,

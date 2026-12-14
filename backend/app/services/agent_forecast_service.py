@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import socket
 import threading
@@ -178,6 +179,29 @@ def append_boss_rules(system_prompt: str) -> str:
     return (system_prompt or "").rstrip() + "\n\n" + section
 
 
+TWO_CHALLENGE_MARKER = "【两次挑战折算口径"
+
+
+def two_challenge_prompt_section() -> str:
+    """两次挑战折算次数与失败次数同源的口径说明（追加，不覆盖线上手改内容）。"""
+    target = float(DEFAULT_TARGET_DEATHS)
+    max_failures = float(DEFAULT_MAX_FAILURES)
+    return f"""{TWO_CHALLENGE_MARKER}：与失败次数同源，以本段为准】
+1. 「两次挑战折算次数」和 failures_used 是同一个计数，不是两笔独立预算：全周累计硬上限 {max_failures:g} 次，本周要求正好等于 {target:g} 次（用满 {target:g} 次、保留 {max_failures - target:g} 次不用）。
+2. 折算方法：1 次记 0，1.5 次记 0.5，2 次记 1；因此「两次 1.5 次 = 一次 2 次 = 1」。即
+   sum(layers 中每个 1.5 次的 0.5 + 每个 2 次的 1) 必须正好等于 {target:g}，failures_used 也按这个合计填写。
+3. 合法组合示例：4 层 2 次 + 其余 1 次 = {target:g}；8 层 1.5 次 = {target:g}；3 层 2 次 + 2 层 1.5 次 = {target:g}。
+   不得出现合计 5.5 这类超过上限 {max_failures:g} 的组合。
+4. 如果前文把「失败次数上限 {max_failures:g} 次」和「可以两次挑战的层数次数合计 {target:g}」写成两条独立规则，请按本段合并理解：同源计数、目标 {target:g}、上限 {max_failures:g}，不要相加、不要理解为额外额度。"""
+
+
+def append_two_challenge_rules(system_prompt: str) -> str:
+    """追加两次挑战折算口径；已包含时不重复追加，原文保持不变。"""
+    if TWO_CHALLENGE_MARKER in (system_prompt or ""):
+        return system_prompt
+    return (system_prompt or "").rstrip() + "\n\n" + two_challenge_prompt_section()
+
+
 def default_system_prompt() -> str:
     stats_start = int(STATS_START_LAYER)
     abyss_min = int(app_settings.ABYSS_LAYER_MIN)
@@ -187,7 +211,7 @@ def default_system_prompt() -> str:
 
 【游戏与资源规则（固定口径，不得违反）】
 1. 全周共享符预算上限 {DEFAULT_PARTICIPANTS * DEFAULT_TALISMANS_PER_PERSON} 张（默认 {DEFAULT_PARTICIPANTS} 人 × 每人 {DEFAULT_TALISMANS_PER_PERSON} 张）。
-2. 全周额外失败次数上限 {DEFAULT_MAX_FAILURES:g} 次；目标是用满 {DEFAULT_TARGET_DEATHS:g} 次、尽量保留 1 次不用。
+2. 全周失败次数上限 {DEFAULT_MAX_FAILURES:g} 次，本周要求正好用掉 {DEFAULT_TARGET_DEATHS:g} 次、保留 1 次不用。「可以两次挑战的层数」按 1.5 次记 0.5、2 次记 1 折算（两次 1.5 次 = 一次 2 次 = 1），折算合计必须正好等于 {DEFAULT_TARGET_DEATHS:g}，且它与 failures_used 是同一个计数，不是两笔独立预算，全周累计不得超过 {DEFAULT_MAX_FAILURES:g} 次。
 3. 全周总耗时上限 {MAX_TOTAL_MINUTES:g} 分钟，并需为最后进场预留约 2.5 分钟。
 4. 本季最高规划到 {FORECAST_MAX_LAYER} 层。
 5. 统计与推断从 {stats_start} 层起，{stats_start} 层以下不逐层输出、不计入总符。时间模型：{LOW_LAYER_START}–{low_end} 层每层按 {LOW_LAYER_MINUTES:g} 分钟计（低层固定 {low_fixed_minutes:g} 分钟）；{abyss_min}–{DEFAULT_HIGH_LAYER_START} 层单次 {LOW_LAYER_MINUTES:g} 分钟；{DEFAULT_HIGH_LAYER_START + 1} 层及以后单次 2.5 分钟。1.5 次和 2 次统一按 5 分钟计。
@@ -197,17 +221,18 @@ def default_system_prompt() -> str:
 9. 历史样本只保留 {stats_start} 层及以上的逐层数据；rule_engine_reference / rule_layer_plan 同样从 {stats_start} 层起，不得把 {stats_start} 层以下计入你的总符或 layers。
 
 【输入结构】
-你会收到一个 JSON，包含 target（本周轮次与属性）、rule_engine_reference（现有规则引擎结论，含逐层方案 layers）、rule_layer_plan（规则引擎逐层方案参考）、layer_metrics（系统算好的逐层数值）、boss_roster（本赛季 {stats_start} 层及以上的 Boss 名单）、historical_samples（按相关性挑选的历史周样本），可能包含 boss_roster_note / clipping_note 说明数据来源与裁剪。
+你会收到一个 JSON，包含 target（本周轮次与属性）、rule_engine_reference（现有规则引擎结论，含逐层方案 layers）、rule_layer_plan（规则引擎逐层方案参考）、two_challenge_rule（两次挑战折算与 failures_used 同源的约束：目标 {DEFAULT_TARGET_DEATHS:g}、上限 {DEFAULT_MAX_FAILURES:g}）、layer_metrics（系统算好的逐层数值）、boss_roster（本赛季 {stats_start} 层及以上的 Boss 名单）、historical_samples（按相关性挑选的历史周样本），可能包含 boss_roster_note / clipping_note 说明数据来源与裁剪。
 
 【输出要求】
 先给 JSON 结论，理由写在 reason 字段里，不要展开推导过程，不要输出推理过程，不要解释。只输出一个严格 JSON 对象，不要 markdown、不要代码块、不要额外文字。字段必须齐全：
-{{"top_layer": <整数，{stats_start} - {FORECAST_MAX_LAYER}>, "total_talismans": <整数，0 - 100>, "total_time_minutes": <数字，0 - {MAX_TOTAL_MINUTES:g}>, "failures_used": <数字，0 - {DEFAULT_MAX_FAILURES:g}>, "reason": "<不超过 200 字的中文理由>", "layers": [{{"layer": <整数>, "attempts": "1次|1.5次|2次", "talismans": <整数>, "hp_remaining": <数字>, "note": "<简短说明>"}}]}}
+{{"top_layer": <整数，{stats_start} - {FORECAST_MAX_LAYER}>, "total_talismans": <整数，0 - 100>, "total_time_minutes": <数字，0 - {MAX_TOTAL_MINUTES:g}>, "failures_used": <数字，必须等于 {DEFAULT_TARGET_DEATHS:g} 且不超过 {DEFAULT_MAX_FAILURES:g}>, "reason": "<不超过 200 字的中文理由>", "layers": [{{"layer": <整数>, "attempts": "1次|1.5次|2次", "talismans": <整数>, "hp_remaining": <数字>, "note": "<简短说明>"}}]}}
 
 逐层方案要求：
 - layers 必须从 {stats_start} 层覆盖到 top_layer，层号连续、不重复，共 top_layer - {stats_start - 1} 层。
 - attempts 只能是 "1次"、"1.5次"、"2次" 三个值之一。
 - sum(layers 的 talismans) 必须等于 total_talismans（允许 ±1，但应尽量精确）。
 - 层数、总符、耗时、失败次数必须自洽；耗时按规则模型的时间口径估算。
+- 两次挑战折算次数（1.5 次记 0.5、2 次记 1）必须正好等于 {DEFAULT_TARGET_DEATHS:g}，且不得超过 {DEFAULT_MAX_FAILURES:g} 次。
 - 可以参考 rule_layer_plan，但允许根据历史样本做调整；{stats_start} 层以下的部分直接忽略。
 - layer_metrics 已经由系统算好，直接使用，不要重新推导；每层 note 里引用你使用的 layer_metrics 数值（如 d1_full_team、attempts_estimate），便于核对。
 
@@ -216,7 +241,9 @@ def default_system_prompt() -> str:
 - 不得违反上述硬上限。
 - reason 指出主要参考了哪些历史周、为什么上调或下调。
 
-{boss_rules_prompt_section()}"""
+{boss_rules_prompt_section()}
+
+{two_challenge_prompt_section()}"""
 
 
 def default_data_note() -> str:
@@ -240,6 +267,8 @@ def ensure_defaults(db: Session) -> None:
     - 缺少「统一起始层（默认 60）」口径时，在现有最大版本之后新增版本（线上 v5 -> v6）；
     - 时间口径回退为原口径时，在线上 v6 之后新增 v7；
     - 缺少 Boss 名单/高消耗说明时，在线上 v8 之后追加并发布 v9；均不覆盖旧版本。
+    - 缺少「两次挑战折算口径」时，追加并发布新版本；即使当前版本由管理员手工修改，
+      也只追加不覆盖，保证手改内容不丢失。
     """
     existing = {
         m.model_id: m
@@ -290,7 +319,14 @@ def ensure_defaults(db: Session) -> None:
             missing_stats = f"统计与推断从 {int(STATS_START_LAYER)} 层起" not in prompt_text
             missing_time = f"低层固定 {low_fixed_minutes:g} 分钟" not in prompt_text
             missing_boss_rules = "【Boss 名单与高消耗折减】" not in prompt_text
-            if missing_v4 or missing_stats or missing_time or missing_boss_rules:
+            missing_two_challenge = TWO_CHALLENGE_MARKER not in prompt_text
+            if (
+                missing_v4
+                or missing_stats
+                or missing_time
+                or missing_boss_rules
+                or missing_two_challenge
+            ):
                 max_version = (
                     db.query(AgentPromptTemplate)
                     .order_by(AgentPromptTemplate.version.desc())
@@ -313,6 +349,7 @@ def ensure_defaults(db: Session) -> None:
                 else:
                     # v9 只追加新段落，保留线上 v8 的原始内容。
                     next_prompt = append_boss_rules(prompt_text)
+                    next_prompt = append_two_challenge_rules(next_prompt)
                 db.query(AgentPromptTemplate).filter(
                     AgentPromptTemplate.is_active == True  # noqa: E712
                 ).update({AgentPromptTemplate.is_active: False})
@@ -325,6 +362,35 @@ def ensure_defaults(db: Session) -> None:
                         updated_by="system",
                     )
                 )
+    # 「两次挑战折算口径」为全局口径：即使线上版本是管理员手工修改的，也只追加新版本，
+    # 不修改 / 覆盖原文，避免丢失手改内容。
+    active = (
+        db.query(AgentPromptTemplate)
+        .filter(AgentPromptTemplate.is_active == True)  # noqa: E712
+        .order_by(AgentPromptTemplate.version.desc())
+        .first()
+    )
+    if active is not None and TWO_CHALLENGE_MARKER not in (active.system_prompt or ""):
+        max_version = (
+            db.query(AgentPromptTemplate)
+            .order_by(AgentPromptTemplate.version.desc())
+            .first()
+        )
+        next_version = (max_version.version if max_version else 0) + 1
+        db.query(AgentPromptTemplate).filter(
+            AgentPromptTemplate.is_active == True  # noqa: E712
+        ).update({AgentPromptTemplate.is_active: False})
+        db.add(
+            AgentPromptTemplate(
+                version=next_version,
+                system_prompt=append_two_challenge_rules(active.system_prompt),
+                data_note=active.data_note or default_data_note(),
+                is_active=True,
+                # 保留原作者标记：管理员手改的版本追加后仍标记为非 system，
+                # 避免后续系统升级逻辑把它当作内置提示词整段重建。
+                updated_by=(active.updated_by or "system"),
+            )
+        )
     db.commit()
 
 
@@ -808,6 +874,11 @@ def _rule_snapshot(result: dict) -> dict:
         "failures_used": prediction.get("deaths_used", prediction.get("failures_used")),
         "deaths_target": prediction.get("deaths_target"),
         "deaths_gap": prediction.get("deaths_gap"),
+        "two_challenge_units": prediction.get(
+            "two_challenge_units", prediction.get("deaths_used")
+        ),
+        "two_challenge_target": prediction.get("two_challenge_target"),
+        "two_challenge_exact": prediction.get("two_challenge_exact"),
         "confidence": prediction.get("confidence"),
         "warnings": result.get("warnings") or [],
         "rule_version": result.get("rule_version"),
@@ -953,7 +1024,25 @@ def _derive_total_time(layers: list[dict]) -> float:
     return round(total, 2)
 
 
-def _parse_agent_output(text: str) -> dict:
+def _two_challenge_units(layers: list[dict]) -> float:
+    """两次挑战折算次数：1.5 次记 0.5、2 次记 1（两次 1.5 次 = 一次 2 次）。"""
+    total = sum(
+        ATTEMPT_FAILURES[ATTEMPTS_VALUE[layer["attempts"]]] for layer in layers
+    )
+    return round(float(total), 2)
+
+
+def _parse_agent_output(
+    text: str,
+    two_challenge_target: float | None = None,
+    max_failures: float | None = None,
+) -> dict:
+    target_units = float(
+        DEFAULT_TARGET_DEATHS if two_challenge_target is None else two_challenge_target
+    )
+    max_failures = float(
+        DEFAULT_MAX_FAILURES if max_failures is None else max_failures
+    )
     parsed, fallback = _extract_json(text)
     raw_layers = parsed.get("layers")
     if not isinstance(raw_layers, list):
@@ -1051,16 +1140,18 @@ def _parse_agent_output(text: str) -> dict:
     if not (0 <= total_time <= MAX_TOTAL_MINUTES):
         raise AgentInvalidResponse(f"模型返回不合规：total_time_minutes 必须在 0-{MAX_TOTAL_MINUTES:g}")
 
-    # failures_used：缺失时按打法换算累加
-    if fallback and parsed.get("failures_used") is None:
-        failures = sum(ATTEMPT_FAILURES[ATTEMPTS_VALUE[layer["attempts"]]] for layer in layers)
+    # failures_used / 两次挑战折算次数：以逐层打法为准（同源计数），
+    # 模型声明的 failures_used 只作为参考，口径不一致时按逐层归一化，不整单失败。
+    units = _two_challenge_units(layers)
+    declared = parsed.get("failures_used")
+    if declared is None:
         derived_fields.append("failures_used")
-    elif parsed.get("failures_used") is None:
-        raise AgentInvalidResponse("模型返回不合规：缺少字段 failures_used")
+        failures_declared = None
     else:
-        failures = _number(parsed["failures_used"], "failures_used")
-    if not (0 <= failures <= DEFAULT_MAX_FAILURES):
-        raise AgentInvalidResponse(f"模型返回不合规：failures_used 必须在 0-{DEFAULT_MAX_FAILURES:g}")
+        failures_declared = round(_number(declared, "failures_used"), 2)
+        if abs(failures_declared - units) > 1e-9:
+            derived_fields.append("failures_used_recomputed")
+    failures = units
 
     reason = str(parsed.get("reason") or "").strip()
     if not reason:
@@ -1079,6 +1170,13 @@ def _parse_agent_output(text: str) -> dict:
         "talismans_diff": layers_sum - int(total_talismans),
         "parse_fallback": fallback,
         "derived_fields": derived_fields,
+        "failures_declared": failures_declared,
+        "two_challenge_units": units,
+        "two_challenge_target": target_units,
+        "two_challenge_max": max_failures,
+        "two_challenge_exact": abs(units - target_units) <= 1e-9,
+        "two_challenge_over_cap": units > max_failures + 1e-9,
+        "two_challenge_repaired": False,
         "totals_corrected": False,
         "totals_original": None,
         "totals_corrected_from": None,
@@ -1225,6 +1323,29 @@ def _mark_row_error(
     db.commit()
 
 
+def _two_challenge_check(row: AgentForecast) -> dict:
+    """两次挑战折算次数核对：与 failures_used 同源，目标 4、上限 5。"""
+    layers = row.parsed_layers or []
+    units = _two_challenge_units(layers) if layers else 0.0
+    rule = row.rule_result or {}
+    target = rule.get("deaths_target")
+    budget = rule.get("budget") or {}
+    max_failures = budget.get("max_failures")
+    try:
+        target_value = float(DEFAULT_TARGET_DEATHS if target is None else target)
+        max_value = float(DEFAULT_MAX_FAILURES if max_failures is None else max_failures)
+    except (TypeError, ValueError):
+        target_value = float(DEFAULT_TARGET_DEATHS)
+        max_value = float(DEFAULT_MAX_FAILURES)
+    return {
+        "units": units,
+        "target": target_value,
+        "max": max_value,
+        "exact": abs(units - target_value) <= 1e-9,
+        "over_cap": units > max_value + 1e-9,
+    }
+
+
 def _layer_check(row: AgentForecast) -> dict | None:
     if row.status != "success":
         return None
@@ -1237,6 +1358,7 @@ def _layer_check(row: AgentForecast) -> dict | None:
     )
     final_total = int(row.parsed_total_talismans or 0)
     raw_total = int(row.totals_original) if row.totals_corrected and row.totals_original is not None else final_total
+    two_challenge = _two_challenge_check(row)
     return {
         "layers_count": len(layers),
         "expected_layers": expected,
@@ -1246,6 +1368,10 @@ def _layer_check(row: AgentForecast) -> dict | None:
         "raw_total_talismans": raw_total,
         "talismans_diff_raw": total - raw_total,
         "totals_corrected": bool(row.totals_corrected),
+        "two_challenge_units": two_challenge["units"],
+        "two_challenge_target": two_challenge["target"],
+        "two_challenge_exact": two_challenge["exact"],
+        "two_challenge_over_cap": two_challenge["over_cap"],
         "ok": abs(total - final_total) <= 1 and len(layers) == expected,
     }
 
@@ -1261,11 +1387,15 @@ def _task_payload(db: Session, row: AgentForecast | None) -> dict | None:
     rule = row.rule_result or {}
     result = None
     if row.status == "success":
+        two_challenge = _two_challenge_check(row)
         result = {
             "top_layer": row.parsed_top_layer,
             "total_talismans": row.parsed_total_talismans,
             "total_time_minutes": row.parsed_total_time_minutes,
             "failures_used": row.parsed_failures_used,
+            "two_challenge_units": two_challenge["units"],
+            "two_challenge_target": two_challenge["target"],
+            "two_challenge_exact": two_challenge["exact"],
             "reason": row.parsed_reason,
             "layers": row.parsed_layers or [],
             "totals_corrected": bool(row.totals_corrected),
@@ -1382,6 +1512,121 @@ def _diag_suffix(parts: dict, max_tokens: int | None) -> str:
     )
 
 
+def _repair_two_challenge(
+    parsed: dict,
+    metrics: dict[int, dict],
+    budget: dict,
+) -> tuple[dict, str | None]:
+    """把超出上限的两次挑战折算次数自动降档到目标（1.5 记 0.5、2 记 1）。
+
+    仅在模型重试后仍超过上限时使用：只下调逐层 attempts，并按 layer_metrics
+    重算补符与耗时，确保不增加总耗时、不突破符预算。返回 (parsed, 说明)。
+    """
+    layers = parsed["layers"]
+    units = float(parsed["two_challenge_units"])
+    target = float(parsed["two_challenge_target"])
+    max_failures = float(parsed["two_challenge_max"])
+    if units <= max_failures + 1e-9:
+        return parsed, None
+
+    total_budget = int(budget.get("total_talismans") or 100)
+    base_minutes = float(budget.get("base_low_layer_minutes") or 0.0)
+    high_start = int(budget.get("high_layer_start") or DEFAULT_HIGH_LAYER_START)
+    high_minutes = float(budget.get("high_layer_minutes") or 2.5)
+    multi_minutes = float(budget.get("multi_attempt_minutes") or 5.0)
+    low_minutes = float(budget.get("low_layer_minutes") or LOW_LAYER_MINUTES)
+
+    def _talismans(layer: int, attempts: float) -> int | None:
+        metric = metrics.get(int(layer)) or {}
+        hp = float(metric.get("boss_hp") or 0)
+        damage_per_talisman = float(metric.get("talisman_damage") or 0)
+        d1 = float(metric.get("d1_full_team_adjusted") or 0)
+        if hp <= 0 or d1 <= 0:
+            return None
+        damage = attempts * d1
+        if damage >= hp:
+            return 0
+        if damage_per_talisman <= 0:
+            return None
+        value = int(math.ceil((hp - damage) / damage_per_talisman - 1e-9))
+        return value if 0 <= value <= total_budget else None
+
+    def _minutes(layer: int, attempts: float) -> float:
+        single = high_minutes if int(layer) > high_start else low_minutes
+        return float(single if attempts == 1.0 else multi_minutes)
+
+    changed = False
+    while units > target + 1e-9:
+        current_total = sum(int(row["talismans"]) for row in layers)
+        candidates = []
+        for index, row in enumerate(layers):
+            current = ATTEMPTS_VALUE[row["attempts"]]
+            if current <= 1.0:
+                continue
+            downgraded = 1.5 if current == 2.0 else 1.0
+            new_talismans = _talismans(int(row["layer"]), downgraded)
+            if new_talismans is None:
+                continue
+            extra = new_talismans - int(row["talismans"])
+            if current_total + extra > total_budget:
+                continue
+            time_delta = _minutes(int(row["layer"]), downgraded) - _minutes(
+                int(row["layer"]), current
+            )
+            candidates.append((extra, time_delta, index, downgraded, new_talismans))
+        if not candidates:
+            break
+        # 优先选额外补符最少的层；同等补符时选更省时间的层
+        extra, _delta, index, downgraded, new_talismans = min(
+            candidates, key=lambda item: (item[0], item[1])
+        )
+        row = layers[index]
+        row["attempts"] = _attempts_label(downgraded)
+        row["talismans"] = int(new_talismans)
+        row["hp_remaining"] = 0.0
+        row["note"] = (row.get("note") or "")[:170] + "（自动降档以控制两次挑战折算次数）"
+        units = round(units - 0.5, 2)
+        changed = True
+
+    if units > max_failures + 1e-9:
+        raise AgentInvalidResponse(
+            f"模型返回不合规：两次挑战折算次数 {units:g} 超过上限 {max_failures:g}，"
+            "且逐层自动降档后仍无法满足（1.5 次记 0.5、2 次记 1）"
+        )
+    if not changed:
+        return parsed, None
+
+    total_talismans = sum(int(row["talismans"]) for row in layers)
+    total_time = round(
+        base_minutes
+        + sum(
+            _minutes(int(row["layer"]), ATTEMPTS_VALUE[row["attempts"]])
+            for row in layers
+        ),
+        2,
+    )
+    previous_total = int(parsed["total_talismans"])
+    parsed["total_talismans"] = total_talismans
+    parsed["talismans_sum"] = total_talismans
+    parsed["talismans_diff"] = 0
+    parsed["total_time_minutes"] = total_time
+    parsed["failures_used"] = units
+    parsed["two_challenge_units"] = units
+    parsed["two_challenge_exact"] = abs(units - target) <= 1e-9
+    parsed["two_challenge_over_cap"] = units > max_failures + 1e-9
+    parsed["two_challenge_repaired"] = True
+    if previous_total != total_talismans:
+        parsed["totals_corrected"] = True
+        parsed["totals_original"] = previous_total
+        parsed["totals_corrected_from"] = previous_total
+        parsed["totals_warning"] = (
+            f"总数已按自动降档后的逐层方案修正（原 {previous_total} → {total_talismans}）"
+        )
+    return parsed, (
+        f"两次挑战折算次数超出上限，已按 1.5 次记 0.5 / 2 次记 1 自动降档为 {units:g} 次"
+    )
+
+
 def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
     """执行一次推断并更新已有任务行；失败时落库后重新抛出。"""
     rnd = ctx["round"]
@@ -1408,6 +1653,9 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
 
         rule_result = compute_forecast(db, rnd.id, attribute=ctx["attribute"], persist=False)
         rule = _rule_snapshot(rule_result)
+        two_challenge_max = float(
+            (rule.get("budget") or {}).get("max_failures") or DEFAULT_MAX_FAILURES
+        )
         all_samples = reverse_all_samples(db)["samples"]
         weekly, clipping_note = _weekly_samples(
             db, rnd.id, ctx["canonical"], ctx["level"], samples=all_samples
@@ -1419,6 +1667,7 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
         layer_metrics, layer_metrics_summary = _build_layer_metrics(
             db, rnd.id, ctx["canonical"], all_samples, boss_roster=boss_roster
         )
+        metrics_by_layer = {int(item["layer"]): item for item in layer_metrics}
         payload = {
             "target": _round_target(db, rnd, ctx["attribute"], ctx["canonical"], ctx["level"]),
             "rule_engine_reference": rule,
@@ -1429,6 +1678,12 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
             "boss_roster_note": roster_data["source_note"],
             "historical_samples": weekly,
             "clipping_note": clipping_note,
+            "two_challenge_rule": {
+                "unit": "1.5次=0.5, 2次=1, 两次1.5次=一次2次",
+                "target_units": rule.get("deaths_target") or DEFAULT_TARGET_DEATHS,
+                "max_failures": two_challenge_max,
+                "same_counter_as": "failures_used",
+            },
         }
         messages = _build_messages(prompt, payload)
         row.rule_result = rule
@@ -1482,16 +1737,37 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
             )
 
         try:
-            parsed = _parse_agent_output(str(raw_text))
+            parsed = _parse_agent_output(
+                str(raw_text), rule.get("deaths_target"), two_challenge_max
+            )
         except AgentInvalidResponse as exc:
             raise AgentInvalidResponse(f"{exc}{_diag_suffix(parts, used_max_tokens)}") from exc
 
-        if abs(parsed["talismans_sum"] - parsed["total_talismans"]) > 1:
-            # 逐层结构合规但总数不符：反馈给模型，仅本次请求重试一次。
+        totals_mismatch = abs(parsed["talismans_sum"] - parsed["total_talismans"]) > 1
+        exact_ok = bool(parsed["two_challenge_exact"])
+        # 口径/组合不一致时先反馈重试一次；已经因空正文提额重试过则不再连续请求，
+        # 直接按逐层数据归一化，避免一次任务连续调用模型。
+        if (totals_mismatch or not exact_ok) and retry_thinking == 0:
             retry_consistency = 1
+            problems = []
+            if totals_mismatch:
+                problems.append(
+                    f"你的逐层补符合计为 {parsed['talismans_sum']}，与声明的 "
+                    f"total_talismans={parsed['total_talismans']} 不符"
+                )
+            if not exact_ok:
+                problems.append(
+                    f"你的两次挑战折算合计为 {parsed['two_challenge_units']:g} 次，"
+                    f"与要求的 {parsed['two_challenge_target']:g} 次不一致"
+                    f"（当前上限 {two_challenge_max:g} 次）"
+                )
             feedback = (
-                f"你的逐层补符合计为 {parsed['talismans_sum']}，与声明的 "
-                f"total_talismans={parsed['total_talismans']} 不符，请修正后重新输出完整 JSON。"
+                "；".join(problems)
+                + "。注意：「两次挑战折算次数」与 failures_used 是同一个计数"
+                f"（1.5 次记 0.5、2 次记 1，两次 1.5 次等于一次 2 次），必须正好等于 "
+                f"{parsed['two_challenge_target']:g}，不要把它当成 {two_challenge_max:g} 次之外的另一笔额度。"
+                "请只调整逐层 attempts（必要时重算 talismans），重新输出完整 JSON 对象"
+                "（含 top_layer/total_talismans/total_time_minutes/failures_used/reason/layers），不要只输出数组。"
             )
             consistency_messages = messages + [{"role": "user", "content": feedback}]
             data, retry_latency = _post_chat(
@@ -1509,26 +1785,43 @@ def _execute_row(db: Session, row: AgentForecast, ctx: dict) -> dict:
                     "模型返回不合规：自洽重试后 content 为空" + _diag_suffix(parts, used_max_tokens)
                 )
             try:
-                parsed = _parse_agent_output(str(raw_text))
+                parsed = _parse_agent_output(
+                    str(raw_text), rule.get("deaths_target"), two_challenge_max
+                )
             except AgentInvalidResponse as exc:
                 raise AgentInvalidResponse(f"{exc}{_diag_suffix(parts, used_max_tokens)}") from exc
 
-            if abs(parsed["talismans_sum"] - parsed["total_talismans"]) > 1:
-                original_total = parsed["total_talismans"]
-                corrected_total = parsed["talismans_sum"]
-                parsed["total_talismans"] = corrected_total
-                parsed["totals_corrected"] = True
-                parsed["totals_original"] = original_total
-                parsed["totals_corrected_from"] = original_total
-                parsed["totals_warning"] = (
-                    f"总数已按逐层修正（原 {original_total} → {corrected_total}）"
-                )
+        if parsed["two_challenge_over_cap"]:
+            # 仍是口径/组合问题：按逐层数据自动降档，避免整单失败
+            parsed, repair_note = _repair_two_challenge(
+                parsed, metrics_by_layer, rule.get("budget") or {}
+            )
+            if repair_note:
+                derived_fields.append("two_challenge_repaired")
+
+        if abs(parsed["talismans_sum"] - parsed["total_talismans"]) > 1:
+            original_total = parsed["total_talismans"]
+            corrected_total = parsed["talismans_sum"]
+            parsed["total_talismans"] = corrected_total
+            parsed["totals_corrected"] = True
+            parsed["totals_original"] = original_total
+            parsed["totals_corrected_from"] = original_total
+            parsed["totals_warning"] = (
+                f"总数已按逐层修正（原 {original_total} → {corrected_total}）"
+            )
+            totals_corrected = True
+            totals_original = original_total
+            totals_warning = parsed["totals_warning"]
+
+        if parsed.get("two_challenge_repaired"):
+            derived_fields.append("two_challenge_repaired")
+            if parsed.get("totals_corrected"):
                 totals_corrected = True
-                totals_original = original_total
-                totals_warning = parsed["totals_warning"]
+                totals_original = parsed.get("totals_original")
+                totals_warning = parsed.get("totals_warning")
 
         parse_fallback = parsed.get("parse_fallback")
-        derived_fields = parsed.get("derived_fields") or []
+        derived_fields = list(dict.fromkeys(derived_fields + (parsed.get("derived_fields") or [])))
         retry_count = retry_thinking + retry_consistency
 
         row.status = "success"

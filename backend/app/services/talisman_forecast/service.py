@@ -407,6 +407,7 @@ def compute_forecast(
             target_deaths=objective_target,
             reserve_minutes=objective_reserve,
             reserve_mode=reserve_mode,
+            exact_deaths=objective_target is not None,
         )
         for scenario, opts in scenario_options.items()
     }
@@ -433,6 +434,19 @@ def compute_forecast(
             warnings.append(
                 f"受符数/时间约束，本周只能安排 {deaths_used:g} 次失败"
                 f"（目标 {target_now:g} 次，已为最后进场预留 {objective_reserve:g} 分钟）"
+            )
+        elif not mid_sol.get("two_challenge_exact", True):
+            warnings.append(
+                f"两次挑战折算次数 {deaths_used:g} 未能凑到目标 {target_now:g} 次"
+                f"（1.5 次记 0.5、2 次记 1）"
+            )
+        elif (
+            mid_sol.get("top_layer_without_exact") is not None
+            and int(mid_sol["top_layer_without_exact"]) > (point_top or 0)
+        ):
+            warnings.append(
+                f"为满足两次挑战折算次数正好 {target_now:g} 次，最高层由 "
+                f"{int(mid_sol['top_layer_without_exact'])} 下调到 {point_top}"
             )
         elif deaths_used >= max_failures - 1e-9 and target_now < max_failures - 1e-9:
             warnings.append(
@@ -601,6 +615,13 @@ def compute_forecast(
             "deaths_used": mid_sol.get("deaths_used", mid_sol["failures_used"]),
             "deaths_target": mid_sol.get("deaths_target"),
             "deaths_gap": mid_sol.get("deaths_gap"),
+            "two_challenge_units": mid_sol.get(
+                "two_challenge_units", mid_sol["failures_used"]
+            ),
+            "two_challenge_target": mid_sol.get("two_challenge_target"),
+            "two_challenge_exact": mid_sol.get("two_challenge_exact"),
+            "two_challenge_fallback": mid_sol.get("exact_fallback"),
+            "top_layer_without_exact": mid_sol.get("top_layer_without_exact"),
             "confidence": confidence,
             "confidence_score": confidence_score,
             "n_eff": n_eff_avg,
@@ -614,7 +635,13 @@ def compute_forecast(
         "objective": {
             "mode": objective,
             "order": (
-                ["top_layer_max", "deaths_gap_min", "time_min", "talismans_min"]
+                [
+                    "top_layer_max",
+                    "two_challenge_exact",
+                    "deaths_gap_min",
+                    "time_min",
+                    "talismans_min",
+                ]
                 if objective_target is not None
                 else ["top_layer_max", "time_min", "deaths_min", "talismans_min"]
             ),
@@ -663,6 +690,11 @@ def compute_forecast(
             "deaths_used": mid_sol.get("deaths_used", mid_sol["failures_used"]),
             "deaths_target": mid_sol.get("deaths_target"),
             "deaths_gap": mid_sol.get("deaths_gap"),
+            "two_challenge_units": mid_sol.get(
+                "two_challenge_units", mid_sol["failures_used"]
+            ),
+            "two_challenge_target": mid_sol.get("two_challenge_target"),
+            "two_challenge_exact": mid_sol.get("two_challenge_exact"),
             "reserve_last_attempt_time": objective_reserve,
             "reserve_mode": reserve_mode,
             "time_available_for_plan": round(
