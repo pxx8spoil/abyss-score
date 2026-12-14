@@ -154,6 +154,7 @@ export const apiForecastLayers = (roundId) => http.get('/admin/forecast/current/
 export const apiForecastRun = (roundId, createdBy, options = {}) =>
   http.post('/admin/forecast/run', null, { params: { round_id: roundId, created_by: createdBy, ...options } })
 export const apiForecastRecords = (params) => http.get('/admin/forecast/records', { params })
+export const apiSimilarWeeks = (payload) => http.post('/admin/forecast/similar-weeks', payload)
 export const apiForecastSettings = () => http.get('/admin/forecast/settings')
 export const apiUpdateForecastSettings = (payload) => http.put('/admin/forecast/settings', payload)
 

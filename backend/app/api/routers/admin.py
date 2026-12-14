@@ -822,6 +822,31 @@ def run_forecast(
         raise HTTPException(400, str(e))
 
 
+@admin_router.post("/forecast/similar-weeks")
+def query_similar_weeks(payload: dict | None = None, db: Session = Depends(get_db)):
+    """相似周查询：按属性等级匹配历史周次（同档优先，其次相差 1 档）。
+
+    payload: { round_id?, attribute_raw?, save_attribute?, season_ids?,
+               levels?, attributes?, created_by? }
+    逐层丢符数据由前端展开时复用 /admin/loss-stats/layer-info。
+    """
+    from app.services.talisman_forecast import similar_weeks
+    payload = payload or {}
+    try:
+        return similar_weeks.query_similar_weeks(
+            db,
+            round_id=payload.get("round_id") or None,
+            attribute_raw=payload.get("attribute_raw"),
+            save_attribute=bool(payload.get("save_attribute")),
+            season_ids=payload.get("season_ids"),
+            levels=payload.get("levels"),
+            attributes_filter=payload.get("attributes"),
+            created_by=payload.get("created_by") or "admin",
+        )
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
 @admin_router.get("/forecast/records")
 def list_forecast_records(
     week_key: str | None = None,

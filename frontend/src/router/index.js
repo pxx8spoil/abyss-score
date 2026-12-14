@@ -26,6 +26,7 @@ const routes = [
       { path: 'table', name: 'admin_table', component: () => import('../views/admin/AbyssTable.vue') },
       { path: 'bottom15', name: 'admin_bottom15', component: () => import('../views/admin/Bottom15.vue') },
       { path: 'forecast', name: 'admin_forecast', component: () => import('../views/admin/ForecastCurrent.vue') },
+      { path: 'forecast/similar', name: 'admin_forecast_similar', component: () => import('../views/admin/SimilarWeeks.vue') },
       { path: 'forecast/layers', name: 'admin_forecast_layers', component: () => import('../views/admin/ForecastLayers.vue') },
       { path: 'forecast/settings', name: 'admin_forecast_settings', component: () => import('../views/admin/ForecastSettings.vue') },
       { path: 'forecast/bosses', name: 'admin_forecast_bosses', component: () => import('../views/admin/ForecastBosses.vue') },
