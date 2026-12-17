@@ -141,27 +141,24 @@ function onGroupClose(index) {
 }
 
 // 路由变化 / 身份确定后，恢复记忆的分组并展开当前页所属分组
-watch(
-  () => [route.path, identity.role],
-  async () => {
-    await nextTick()
-    openGroups.value.forEach((key) => {
-      if (submenuKeys.value.has(key)) menuRef.value?.open(key)
-    })
-    const key = activeGroupKey.value
-    if (key && submenuKeys.value.has(key)) menuRef.value?.open(key)
-  }
-)
+// 折叠态（手机端隐藏的桌面菜单）不主动展开：el-menu 在折叠态下展开分组会渲染浮层，
+// 该浮层 teleport 到 body，不受父级 display:none 影响，会盖在页面左上角
+async function applyOpenGroups() {
+  if (props.collapsed) return
+  await nextTick()
+  const keys = new Set([...openGroups.value, activeGroupKey.value].filter(Boolean))
+  keys.forEach((key) => {
+    if (submenuKeys.value.has(key)) menuRef.value?.open(key)
+  })
+}
+
+watch(() => [route.path, identity.role], applyOpenGroups)
 
 // 从图标态切回展开态时，恢复记忆中的展开分组
 watch(
   () => props.collapsed,
-  async (val) => {
-    if (val) return
-    await nextTick()
-    openGroups.value.forEach((key) => {
-      if (submenuKeys.value.has(key)) menuRef.value?.open(key)
-    })
+  (val) => {
+    if (!val) applyOpenGroups()
   }
 )
 </script>

@@ -8,7 +8,7 @@
     <!-- 手机端抽屉菜单 -->
     <el-drawer v-model="sidebarOpen" direction="ltr" :size="220" :with-header="false" class="side-drawer">
       <div class="logo">深渊管理端</div>
-      <AdminSideMenu @select="sidebarOpen = false" />
+      <AdminSideMenu @select="closeSidebar" />
     </el-drawer>
 
     <el-container>
@@ -86,19 +86,30 @@
 </template>
 
 <script setup>
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useIdentityStore } from '../stores/identity'
 import { useSeasonStore } from '../stores/season'
-import { useRouter } from 'vue-router'
+import { useRouter, useRoute } from 'vue-router'
 import { apiCreateSeason, apiUpdateSeason } from '../api'
 import AdminSideMenu from '../components/AdminSideMenu.vue'
 const identity = useIdentityStore()
 const season = useSeasonStore()
 const router = useRouter()
+const route = useRoute()
 
 // 手机端抽屉菜单
 const sidebarOpen = ref(false)
+
+function closeSidebar() {
+  sidebarOpen.value = false
+}
+
+// 路由变化（点击菜单、前进/后退）时收起抽屉，避免残留遮挡页面
+watch(
+  () => route.fullPath,
+  () => closeSidebar()
+)
 
 // 侧栏图标态（localStorage 记忆；首次访问时窄屏默认收起）
 const COLLAPSE_KEY = 'abyss_sidebar_collapsed'
