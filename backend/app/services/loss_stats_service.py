@@ -123,6 +123,7 @@ def get_layer_info(db: Session, round_id: int) -> dict:
             "layer": layer,
             "hp": _hp,
             "boss_name": info.boss_name if info else "",
+            "boss_attribute": (info.boss_attribute or "") if info else "",
             "times": _times,
             "remaining_hp": info.remaining_hp if info else 0,
             "avg_hp": round(_hp / _times, 1) if _times else 0,
@@ -171,14 +172,16 @@ def save_round_info(
         if info is None:
             info = RoundLayerInfo(round_id=round_id, layer=layer)
             db.add(info)
-            old = {"boss_name": None, "times": 0, "remaining_hp": 0}
+            old = {"boss_name": None, "boss_attribute": None, "times": 0, "remaining_hp": 0}
         else:
             old = {
                 "boss_name": info.boss_name,
+                "boss_attribute": info.boss_attribute,
                 "times": info.times,
                 "remaining_hp": info.remaining_hp,
             }
         info.boss_name = item.get("boss_name") or None
+        info.boss_attribute = (item.get("boss_attribute") or "").strip() or None
         try:
             info.times = float(item.get("times", 0) or 0)
         except (TypeError, ValueError):
@@ -189,6 +192,7 @@ def save_round_info(
             info.remaining_hp = 0
         new = {
             "boss_name": info.boss_name,
+            "boss_attribute": info.boss_attribute,
             "times": info.times,
             "remaining_hp": info.remaining_hp,
         }

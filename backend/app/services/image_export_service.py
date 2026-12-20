@@ -533,7 +533,7 @@ def render_loss_stats_image(db: Session, round_id: int) -> bytes:
     table1_w = squad_col_w + n_layers * col_w + zero_col_w
 
     # 表2列宽
-    t2_cols = [90, 100, 230, 100, 110, 115, 115]
+    t2_cols = [90, 100, 230, 90, 100, 110, 115, 115]
     t2_col_w = [w * s for w in t2_cols]
     table2_w = sum(t2_col_w)
 
@@ -677,7 +677,7 @@ def render_loss_stats_image(db: Session, round_id: int) -> bytes:
     t2_bottom = ry + row_h
 
     # 表头
-    headers = ["层数", "血量", "Boss", "次数", "丢符数", "剩余血量", "人均血量"]
+    headers = ["层数", "血量", "Boss", "属性", "次数", "丢符数", "剩余血量", "人均血量"]
     for h, w, gx in zip(headers, t2_col_w, t2_xs):
         _draw_centered(draw, h, gx + w // 2, text_y(y2, header_h, SZ_HEAD), SZ_HEAD, True, TEXT)
 
@@ -689,16 +689,17 @@ def render_loss_stats_image(db: Session, round_id: int) -> bytes:
     for r in info["rows"]:
         times = r["times"]
         times_str = str(int(times)) if float(times).is_integer() else str(times)
-        cells = [str(r["layer"]), str(r["hp"]), r["boss_name"] or "", times_str, str(r["lost_count"]),
+        cells = [str(r["layer"]), str(r["hp"]), r["boss_name"] or "", r.get("boss_attribute") or "",
+                 times_str, str(r["lost_count"]),
                  _fmt_num(r.get("remaining_hp", 0)), _fmt_num(r.get("avg_hp", 0))]
         for j, (txt, w, gx) in enumerate(zip(cells, t2_col_w, t2_xs)):
-            color = RED if j == 4 and r["lost_count"] > 0 else TEXT
-            bold = j == 4 and r["lost_count"] > 0
+            color = RED if j == 5 and r["lost_count"] > 0 else TEXT
+            bold = j == 5 and r["lost_count"] > 0
             _draw_centered(draw, txt, gx + w // 2, text_y(ry, row_h, SZ_CELL), SZ_CELL, bold, color)
         ry += row_h
 
     # 合计
-    total_cells = ["合计", "", "", "", str(info["total_lost"]), "", ""]
+    total_cells = ["合计", "", "", "", "", str(info["total_lost"]), "", ""]
     for txt, w, gx in zip(total_cells, t2_col_w, t2_xs):
         _draw_centered(draw, txt, gx + w // 2, text_y(ry, row_h, SZ_CELL), SZ_CELL, True,
                        RED if txt == str(info["total_lost"]) else TEXT)

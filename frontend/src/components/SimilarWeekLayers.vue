@@ -14,6 +14,9 @@
       <el-table-column label="Boss" prop="boss_name" width="160">
         <template #default="{ row }">{{ row.boss_name || '—' }}</template>
       </el-table-column>
+      <el-table-column label="属性" prop="boss_attribute" width="100" align="center">
+        <template #default="{ row }">{{ row.boss_attribute || '—' }}</template>
+      </el-table-column>
       <el-table-column label="次数" prop="times" width="80" align="center" />
       <el-table-column label="丢符数" prop="lost_count" width="90" align="center" />
       <el-table-column label="剩余血量(万)" prop="remaining_hp" width="120" align="center" />

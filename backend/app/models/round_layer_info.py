@@ -16,6 +16,9 @@ class RoundLayerInfo(Base):
     round_id: Mapped[int] = mapped_column(Integer, ForeignKey("abyss_rounds.id", ondelete="CASCADE"), nullable=False, index=True)
     layer: Mapped[int] = mapped_column(Integer, nullable=False, comment="层数 56-75")
     boss_name: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="该层 Boss 名称")
+    boss_attribute: Mapped[str | None] = mapped_column(
+        String(32), nullable=True, comment="Boss 自身属性（默认正常），与轮次属性无关"
+    )
     times: Mapped[float] = mapped_column(Float, default=0, nullable=False, comment="通关次数 0/1/1.5/2")
     remaining_hp: Mapped[float] = mapped_column(Float, default=0, nullable=False, comment="剩余血量（万），手动填写")
     boss_canonical: Mapped[str | None] = mapped_column(String(64), nullable=True, comment="匹配后的规范 Boss 名")

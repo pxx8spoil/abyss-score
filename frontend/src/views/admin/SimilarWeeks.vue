@@ -324,6 +324,7 @@ function layerRows(rid) {
       layer: '合计',
       hp: '',
       boss_name: '',
+      boss_attribute: '',
       times: '',
       remaining_hp: '',
       avg_hp: '',

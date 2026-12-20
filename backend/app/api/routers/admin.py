@@ -1153,8 +1153,8 @@ def get_loss_stats_layer_info(round_id: int, db: Session = Depends(get_db)):
 
 @admin_router.put("/loss-stats/round-info")
 def save_loss_stats_round_info(payload: dict, request: Request, db: Session = Depends(get_db)):
-    """保存轮次属性与各层 Boss/次数。
-    payload: { round_id, element, layers: [{layer, boss_name, times, remaining_hp}],
+    """保存轮次属性与各层 Boss/属性/次数。
+    payload: { round_id, element, layers: [{layer, boss_name, boss_attribute, times, remaining_hp}],
               confirm_historical_edit?, operator? }
     """
     from app.services import loss_stats_service
@@ -1242,11 +1242,11 @@ def export_loss_stats_csv(round_id: int, db: Session = Depends(get_db)):
 
     # 表2
     writer.writerow([f"赛季/轮次：{info['round_date']} ({info['week_key']})  属性：{info['element'] or ''}"])
-    writer.writerow(["层数", "血量", "Boss", "次数", "丢符数", "剩余血量", "人均血量"])
+    writer.writerow(["层数", "血量", "Boss", "属性", "次数", "丢符数", "剩余血量", "人均血量"])
     for r in info["rows"]:
-        writer.writerow([r["layer"], r["hp"], r["boss_name"], r["times"], r["lost_count"],
-                         r["remaining_hp"], r["avg_hp"]])
-    writer.writerow(["合计", "", "", "", info["total_lost"], "", ""])
+        writer.writerow([r["layer"], r["hp"], r["boss_name"], r["boss_attribute"], r["times"],
+                         r["lost_count"], r["remaining_hp"], r["avg_hp"]])
+    writer.writerow(["合计", "", "", "", "", info["total_lost"], "", ""])
 
     buf.seek(0)
     return StreamingResponse(

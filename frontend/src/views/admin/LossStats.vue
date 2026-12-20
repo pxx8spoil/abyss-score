@@ -84,6 +84,18 @@
             </div>
           </template>
         </el-table-column>
+        <el-table-column label="属性" prop="boss_attribute" width="110" align="center">
+          <template #default="{ row }">
+            <el-input
+              v-if="!row.__isSummary && !isHistoryReadonly"
+              :model-value="row.boss_attribute"
+              size="small"
+              placeholder="正常"
+              @update:model-value="(v) => { row.boss_attribute = v }"
+            />
+            <span v-else-if="!row.__isSummary">{{ row.boss_attribute || '—' }}</span>
+          </template>
+        </el-table-column>
         <el-table-column label="次数" prop="times" width="110" align="center">
           <template #default="{ row }">
             <el-select
@@ -293,7 +305,7 @@ async function loadData() {
   squadRows.value = [...dataRows, { label: '合计', __isSummary: true, ...matrix.totals }]
   const rows = info.rows
   const total = rows.reduce((s, r) => s + (r.lost_count || 0), 0)
-  layerRows.value = [...rows, { layer: '合计', hp: '', boss_name: '', times: '', remaining_hp: '', avg_hp: '', lost_count: total, __isSummary: true }]
+  layerRows.value = [...rows, { layer: '合计', hp: '', boss_name: '', boss_attribute: '', times: '', remaining_hp: '', avg_hp: '', lost_count: total, __isSummary: true }]
   element.value = info.element || ''
 }
 
@@ -327,7 +339,14 @@ function recalcAvgHp(row) {
 }
 function onBossInput(row) {
   const hasBoss = !!(row.boss_name && row.boss_name.trim())
-  if (hasBoss) { if (!row.times) row.times = 1 } else { row.times = 0 }
+  if (hasBoss) {
+    if (!row.times) row.times = 1
+    // Boss 自身属性：填了 Boss 名后默认「正常」，不覆盖已手填的值（与轮次属性无关）
+    if (!(row.boss_attribute || '').trim()) row.boss_attribute = '正常'
+  } else {
+    row.times = 0
+    row.boss_attribute = ''
+  }
   recalcAvgHp(row)
   row.__match = null
   row.__addedDraft = null
@@ -406,7 +425,7 @@ async function saveRoundInfo() {
       element: element.value,
       layers: layerRows.value
         .filter(r => !r.__isSummary)
-        .map(r => ({ layer: r.layer, boss_name: r.boss_name, times: r.times, remaining_hp: r.remaining_hp })),
+        .map(r => ({ layer: r.layer, boss_name: r.boss_name, boss_attribute: r.boss_attribute, times: r.times, remaining_hp: r.remaining_hp })),
       confirm_historical_edit: historyEditMode.value,
       operator: currentSeasonCode.value ? `admin@${currentSeasonCode.value}` : 'admin',
     })

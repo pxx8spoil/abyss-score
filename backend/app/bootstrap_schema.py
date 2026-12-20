@@ -30,6 +30,9 @@ _NEW_COLUMNS = {
         ("snapshot_edited_at", "DATETIME NULL"),
         ("is_locked", "TINYINT(1) NOT NULL DEFAULT 0"),
     ],
+    "round_layer_info": [
+        ("boss_attribute", "VARCHAR(32) NULL"),
+    ],
     "round_edit_audit_log": [
         ("no_change", "TINYINT(1) NOT NULL DEFAULT 0"),
     ],
